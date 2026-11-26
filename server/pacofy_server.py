@@ -1,7 +1,7 @@
 """Pacofy - servidor para el PC.
 
 Hace dos cosas:
-  1. Sirve la app (carpeta ../web) para abrirla desde el iPhone.
+  1. Sirve la app (carpeta principal del proyecto) para abrirla desde el iPhone.
   2. Convierte vídeos de YouTube a mp3 (por enlace o buscando por nombre).
 
 Uso:  python pacofy_server.py   (o doble clic en iniciar.bat)
@@ -28,7 +28,7 @@ except ImportError:  # se avisa al arrancar
     yt_dlp = None
 
 BASE = Path(__file__).resolve().parent
-WEB_DIR = (BASE.parent / "web").resolve()
+WEB_DIR = BASE.parent.resolve()  # la app está en la raíz del proyecto
 DATA_DIR = BASE / "descargas"
 DATA_DIR.mkdir(exist_ok=True)
 PORT = int(os.environ.get("PACOFY_PORT", "8765"))

@@ -2,7 +2,7 @@
 
 Tu música en el iPhone, como Spotify, pero con tus propias canciones.
 
-- **web/**: la app que se instala en el iPhone. Las canciones se guardan dentro del iPhone y funcionan sin internet.
+- **index.html, app.js…** (carpeta principal): la app que se instala en el iPhone. Las canciones se guardan dentro del iPhone y funcionan sin internet.
 - **server/**: el convertidor de YouTube a mp3, que funciona en tu PC con Windows.
 
 ## 1. Instalar la app en el iPhone
