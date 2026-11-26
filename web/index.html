@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+  <meta name="theme-color" content="#121212">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Pacofy">
+  <link rel="apple-touch-icon" href="icons/icon-180.png">
+  <link rel="icon" href="icons/icon-192.png">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="stylesheet" href="styles.css">
+  <title>Pacofy</title>
+</head>
+<body>
+  <header class="topbar">
+    <h1 id="view-title">Biblioteca</h1>
+    <button id="btn-back" class="icon-btn hidden" aria-label="Atrás">‹</button>
+    <button id="btn-header-action" class="icon-btn hidden" aria-label="Más">⋯</button>
+  </header>
+
+  <main id="view"></main>
+
+  <!-- Mini reproductor -->
+  <div id="mini" class="mini hidden">
+    <div class="mini-progress"><div id="mini-bar"></div></div>
+    <div class="mini-body">
+      <div class="cover small" id="mini-cover"></div>
+      <div class="mini-text" id="mini-open">
+        <div class="t" id="mini-title"></div>
+        <div class="s" id="mini-artist"></div>
+      </div>
+      <button class="icon-btn" id="mini-play" aria-label="Reproducir">▶</button>
+      <button class="icon-btn" id="mini-next" aria-label="Siguiente">⏭</button>
+    </div>
+  </div>
+
+  <nav class="tabs">
+    <button data-tab="library" class="active"><span>♫</span>Biblioteca</button>
+    <button data-tab="playlists"><span>☰</span>Listas</button>
+    <button data-tab="add"><span>＋</span>Añadir</button>
+    <button data-tab="settings"><span>⚙</span>Ajustes</button>
+  </nav>
+
+  <!-- Reproductor a pantalla completa -->
+  <section id="player" class="player hidden" aria-hidden="true">
+    <button class="icon-btn close" id="player-close" aria-label="Cerrar">⌄</button>
+    <div class="cover big" id="player-cover"></div>
+    <div class="player-meta">
+      <div>
+        <div class="t" id="player-title"></div>
+        <div class="s" id="player-artist"></div>
+      </div>
+      <button class="icon-btn fav" id="player-fav" aria-label="Favorito">♡</button>
+    </div>
+    <input type="range" id="seek" min="0" max="1000" value="0">
+    <div class="times"><span id="t-cur">0:00</span><span id="t-dur">0:00</span></div>
+    <div class="controls">
+      <button class="icon-btn" id="btn-shuffle" aria-label="Aleatorio">⇄</button>
+      <button class="icon-btn" id="btn-prev" aria-label="Anterior">⏮</button>
+      <button class="icon-btn play" id="btn-play" aria-label="Reproducir">▶</button>
+      <button class="icon-btn" id="btn-next" aria-label="Siguiente">⏭</button>
+      <button class="icon-btn" id="btn-repeat" aria-label="Repetir">↻</button>
+    </div>
+    <div class="player-actions">
+      <button class="pill" id="player-edit">Editar</button>
+      <button class="pill" id="player-addlist">Añadir a lista</button>
+      <button class="pill" id="player-queue">Cola</button>
+    </div>
+  </section>
+
+  <div id="sheet-backdrop" class="backdrop hidden"></div>
+  <section id="sheet" class="sheet hidden"></section>
+  <div id="toast" class="toast hidden"></div>
+
+  <audio id="audio" preload="metadata" playsinline></audio>
+  <input type="file" id="file-input" multiple accept="audio/*,video/*,.mp3,.m4a,.aac,.wav,.flac,.ogg,.opus,.mp4,.mov,.m4v,.webm" class="hidden">
+  <input type="file" id="backup-input" accept=".json,application/json" class="hidden">
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>

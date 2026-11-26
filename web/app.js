@@ -1,0 +1,1037 @@
+import { db } from "./db.js";
+import { readId3, guessFromFilename, getDuration, cleanYoutubeTitle } from "./tags.js";
+
+// ---------- Estado ----------
+const S = {
+  songs: new Map(),
+  playlists: [],
+  coverUrls: new Map(),
+  memBlobs: new Map(),
+  memCovers: new Map(),
+  tab: "library",
+  stack: [], // navegación dentro de una pestaña
+  libFilter: "songs",
+  query: "",
+  settings: { serverUrl: "", targetPlaylist: "" },
+  jobs: [],
+};
+const P = { // reproductor
+  queue: [],
+  index: -1,
+  shuffle: false,
+  repeat: "off", // off | all | one
+  currentUrl: null,
+  original: [],
+};
+
+const $ = (s) => document.querySelector(s);
+const audio = $("#audio");
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const uid = () => (crypto.randomUUID ? crypto.randomUUID() : Date.now().toString(36) + Math.random().toString(36).slice(2));
+const fmt = (sec) => { sec = Math.max(0, Math.floor(sec || 0)); return `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, "0")}`; };
+const fmtSize = (b) => b > 1e9 ? (b / 1e9).toFixed(2) + " GB" : b > 1e7 ? (b / 1e6).toFixed(0) + " MB" : (b / 1e6).toFixed(1) + " MB";
+const byText = (a, b) => a.localeCompare(b, "es", { sensitivity: "base" });
+const norm = (s) => (s || "").normalize("NFD").replace(/[̀-ͯ]/g, "").toLowerCase();
+
+function toast(msg, ms = 2600) {
+  const t = $("#toast");
+  t.textContent = msg;
+  t.classList.remove("hidden");
+  clearTimeout(toast._t);
+  toast._t = setTimeout(() => t.classList.add("hidden"), ms);
+}
+
+// ---------- Datos ----------
+async function load() {
+  const [songs, playlists, settings] = await Promise.all([
+    db.getAll("songs"), db.getAll("playlists"), db.get("settings", "app"),
+  ]);
+  songs.forEach((s) => S.songs.set(s.id, s));
+  S.playlists = playlists.sort((a, b) => a.createdAt - b.createdAt);
+  if (settings) Object.assign(S.settings, settings);
+  if (!S.settings.serverUrl && location.port === "8765") S.settings.serverUrl = location.origin;
+  for (const s of songs) if (s.hasCover) loadCover(s.id);
+}
+
+async function loadCover(id) {
+  if (S.coverUrls.has(id)) return S.coverUrls.get(id);
+  const blob = S.memCovers.get(id) || await db.getBlob("covers", id).catch(() => null);
+  if (!blob) return null;
+  const url = URL.createObjectURL(blob);
+  S.coverUrls.set(id, url);
+  document.querySelectorAll(`[data-cover="${id}"]`).forEach((el) => setCover(el, id));
+  return url;
+}
+
+function setCover(el, id) {
+  const url = id && S.coverUrls.get(id);
+  if (url) { el.style.backgroundImage = `url("${url}")`; el.classList.add("has-img"); }
+  else { el.style.backgroundImage = ""; el.classList.remove("has-img"); }
+}
+
+const saveSettings = () => db.put("settings", { ...S.settings }, "app");
+const savePlaylist = (p) => db.put("playlists", p);
+const saveSong = (s) => (S.memBlobs.has(s.id) ? Promise.resolve() : db.put("songs", s));
+
+function songList() { return [...S.songs.values()]; }
+
+// ---------- Importar ----------
+const AUDIO_EXT = /\.(mp3|m4a|aac|wav|flac|ogg|opus|aiff?|caf|alac)$/i;
+const VIDEO_EXT = /\.(mp4|mov|m4v|webm|mkv|3gp)$/i;
+
+async function importFiles(files, playlistId) {
+  files = [...files];
+  if (!files.length) return;
+  const existing = new Set(songList().map((s) => s.fileName + "|" + s.size));
+  let added = 0, skipped = 0, failed = 0;
+  let lastError = "";
+  const newIds = [];
+  for (let i = 0; i < files.length; i++) {
+    const f = files[i];
+    toast(`Importando ${i + 1} de ${files.length}…`, 60000);
+    const isVideo = (f.type || "").startsWith("video/") || VIDEO_EXT.test(f.name);
+    const isAudio = (f.type || "").startsWith("audio/") || AUDIO_EXT.test(f.name);
+    if (!isVideo && !isAudio) { failed++; lastError = `«${f.name}» no es un audio o vídeo que reconozca`; continue; }
+    if (existing.has(f.name + "|" + f.size)) { skipped++; continue; }
+    try {
+      let tags = {};
+      if (/\.mp3$/i.test(f.name) || f.type === "audio/mpeg") tags = await readId3(f).catch(() => ({}));
+      const guess = guessFromFilename(f.name);
+      const duration = await getDuration(f);
+      const song = {
+        id: uid(),
+        title: tags.title || guess.title || f.name,
+        artist: tags.artist || guess.artist || "",
+        album: tags.album || "",
+        genre: tags.genre || "",
+        favorite: false,
+        duration,
+        size: f.size,
+        fileName: f.name,
+        mime: f.type || (isVideo ? "video/mp4" : "audio/mpeg"),
+        isVideo,
+        source: "archivos",
+        hasCover: !!tags.cover,
+        addedAt: Date.now() + i,
+        plays: 0,
+      };
+      const blob = new Blob([await f.arrayBuffer()], { type: song.mime });
+      try {
+        await db.addSong(song, blob, tags.cover || null);
+      } catch (err) {
+        if (err && err.name === "QuotaExceededError") throw err;
+        // Si el almacenamiento falla, la canción se queda solo mientras la app esté abierta
+        console.error(err);
+        S.memBlobs.set(song.id, blob);
+        if (tags.cover) S.memCovers.set(song.id, tags.cover);
+        lastError = "No se pudo guardar en el iPhone (" + (err?.name || err) + "). Se escuchará solo mientras no cierres la app.";
+      }
+      S.songs.set(song.id, song);
+      if (tags.cover) loadCover(song.id);
+      newIds.push(song.id);
+      added++;
+    } catch (e) {
+      console.error(e);
+      failed++;
+      lastError = `«${f.name}»: ${e?.name || ""} ${e?.message || e}`.trim();
+      if (e && e.name === "QuotaExceededError") { toast("No queda espacio para más canciones."); break; }
+    }
+  }
+  if (playlistId && newIds.length) await addToPlaylist(playlistId, newIds, true);
+  let msg = `${added} añadida${added === 1 ? "" : "s"}`;
+  if (skipped) msg += `, ${skipped} ya estaba${skipped === 1 ? "" : "n"}`;
+  if (failed) msg += `, ${failed} no se pudo`;
+  if (lastError) msg += `\n${lastError}`;
+  toast(msg, lastError ? 9000 : 3500);
+  render();
+}
+
+// ---------- Listas ----------
+async function createPlaylist(name) {
+  const p = { id: uid(), name: name.trim() || "Nueva lista", songIds: [], createdAt: Date.now() };
+  S.playlists.push(p);
+  await savePlaylist(p);
+  return p;
+}
+
+async function addToPlaylist(pid, ids, quiet) {
+  const p = S.playlists.find((x) => x.id === pid);
+  if (!p) return;
+  let n = 0;
+  for (const id of ids) if (!p.songIds.includes(id)) { p.songIds.push(id); n++; }
+  await savePlaylist(p);
+  if (!quiet) toast(n ? `Añadida a «${p.name}»` : `Ya estaba en «${p.name}»`);
+}
+
+// ---------- Reproductor ----------
+async function playList(ids, startIndex = 0) {
+  ids = ids.filter((id) => S.songs.has(id));
+  if (!ids.length) return;
+  P.original = ids.slice();
+  P.shuffle = false;
+  P.queue = ids;
+  P.index = Math.min(Math.max(0, startIndex), ids.length - 1);
+  await loadCurrent(true);
+}
+
+function shuffleInPlace(a) {
+  for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; }
+  return a;
+}
+
+function current() { return S.songs.get(P.queue[P.index]); }
+
+async function loadCurrent(autoplay) {
+  const song = current();
+  if (!song) return;
+  const blob = S.memBlobs.get(song.id) || await db.getBlob("audio", song.id).catch(() => null);
+  if (!blob) { toast("No encuentro el audio de esta canción"); return; }
+  if (P.currentUrl) URL.revokeObjectURL(P.currentUrl);
+  P.currentUrl = URL.createObjectURL(blob);
+  audio.src = P.currentUrl;
+  if (autoplay) {
+    try { await audio.play(); } catch (e) { console.warn(e); }
+  }
+  song.plays = (song.plays || 0) + 1;
+  song.lastPlayed = Date.now();
+  saveSong(song);
+  updatePlayerUI();
+  updateMediaSession();
+  if (!song.duration) audio.addEventListener("loadedmetadata", () => {
+    if (isFinite(audio.duration)) { song.duration = Math.round(audio.duration); saveSong(song); }
+  }, { once: true });
+}
+
+function next(auto = false) {
+  if (!P.queue.length) return;
+  if (auto && P.repeat === "one") { audio.currentTime = 0; audio.play(); return; }
+  if (P.index < P.queue.length - 1) P.index++;
+  else if (P.repeat === "all" || !auto) P.index = 0;
+  else { audio.pause(); updatePlayerUI(); return; }
+  loadCurrent(true);
+}
+
+function prev() {
+  if (audio.currentTime > 3 || P.index === 0) { audio.currentTime = 0; return; }
+  P.index--;
+  loadCurrent(true);
+}
+
+function togglePlay() {
+  if (!current()) {
+    const all = sortedSongs(songList());
+    if (all.length) playList(all.map((s) => s.id), 0);
+    return;
+  }
+  audio.paused ? audio.play() : audio.pause();
+}
+
+function toggleShuffle() {
+  if (!P.queue.length) { P.shuffle = !P.shuffle; updatePlayerUI(); return; }
+  const cur = P.queue[P.index];
+  P.shuffle = !P.shuffle;
+  if (P.shuffle) {
+    P.original = P.queue.slice();
+    const rest = P.queue.filter((id, i) => i !== P.index);
+    P.queue = [cur, ...shuffleInPlace(rest)];
+    P.index = 0;
+  } else {
+    P.queue = P.original.length ? P.original.slice() : P.queue;
+    P.index = Math.max(0, P.queue.indexOf(cur));
+  }
+  updatePlayerUI();
+}
+
+function cycleRepeat() {
+  P.repeat = P.repeat === "off" ? "all" : P.repeat === "all" ? "one" : "off";
+  updatePlayerUI();
+  toast(P.repeat === "off" ? "Repetir desactivado" : P.repeat === "all" ? "Repetir lista" : "Repetir canción", 1500);
+}
+
+function playNext(id) {
+  if (!current()) return playList([id], 0);
+  P.queue.splice(P.index + 1, 0, id);
+  toast("Sonará a continuación");
+}
+
+function addToQueue(id) {
+  if (!current()) return playList([id], 0);
+  P.queue.push(id);
+  toast("Añadida a la cola");
+}
+
+function updatePlayerUI() {
+  const song = current();
+  $("#mini").classList.toggle("hidden", !song);
+  const playing = !audio.paused;
+  $("#mini-play").textContent = playing ? "⏸" : "▶";
+  $("#btn-play").textContent = playing ? "⏸" : "▶";
+  $("#btn-shuffle").classList.toggle("on", P.shuffle);
+  $("#btn-repeat").classList.toggle("on", P.repeat !== "off");
+  $("#btn-repeat").textContent = P.repeat === "one" ? "↻¹" : "↻";
+  if (!song) return;
+  $("#mini-title").textContent = song.title;
+  $("#mini-artist").textContent = song.artist || "Artista desconocido";
+  $("#player-title").textContent = song.title;
+  $("#player-artist").textContent = song.artist || "Artista desconocido";
+  $("#player-fav").textContent = song.favorite ? "♥" : "♡";
+  $("#player-fav").classList.toggle("on", !!song.favorite);
+  for (const el of [$("#mini-cover"), $("#player-cover")]) { el.dataset.cover = song.id; setCover(el, song.id); }
+  document.querySelectorAll(".row[data-id]").forEach((r) => r.classList.toggle("playing", r.dataset.id === song.id));
+}
+
+function updateProgress() {
+  const d = audio.duration || current()?.duration || 0;
+  const t = audio.currentTime || 0;
+  $("#mini-bar").style.width = d ? `${(t / d) * 100}%` : "0";
+  if (!seeking) $("#seek").value = d ? Math.round((t / d) * 1000) : 0;
+  $("#t-cur").textContent = fmt(t);
+  $("#t-dur").textContent = fmt(d);
+}
+let seeking = false;
+
+async function updateMediaSession() {
+  if (!("mediaSession" in navigator)) return;
+  const song = current();
+  if (!song) return;
+  const artwork = [];
+  const url = await loadCover(song.id);
+  if (url) artwork.push({ src: url, sizes: "512x512", type: "image/jpeg" });
+  else artwork.push({ src: "icons/icon-512.png", sizes: "512x512", type: "image/png" });
+  navigator.mediaSession.metadata = new MediaMetadata({
+    title: song.title, artist: song.artist || "", album: song.album || "Pacofy", artwork,
+  });
+}
+
+function setupMediaSession() {
+  if (!("mediaSession" in navigator)) return;
+  const ms = navigator.mediaSession;
+  const h = (a, fn) => { try { ms.setActionHandler(a, fn); } catch { /* no soportado */ } };
+  h("play", () => audio.play());
+  h("pause", () => audio.pause());
+  h("previoustrack", prev);
+  h("nexttrack", () => next());
+  h("seekto", (e) => { if (e.seekTime != null) audio.currentTime = e.seekTime; });
+}
+
+// ---------- Vistas ----------
+function sortedSongs(list) {
+  return list.sort((a, b) => byText(a.title, b.title));
+}
+
+function filterSongs(list, q) {
+  if (!q) return list;
+  const n = norm(q);
+  return list.filter((s) => norm(`${s.title} ${s.artist} ${s.album} ${s.genre}`).includes(n));
+}
+
+function songRow(s, opts = {}) {
+  const sub = [s.isVideo ? "🎬" : "", s.favorite ? "♥" : "", s.artist || "Artista desconocido", s.duration ? fmt(s.duration) : ""].filter(Boolean).join(" · ");
+  return `<li class="row${current()?.id === s.id ? " playing" : ""}" data-id="${s.id}" data-action="play" data-ctx="${opts.ctx || ""}" data-i="${opts.i ?? ""}">
+    ${opts.handle ? `<button class="handle" data-action="move-up" data-i="${opts.i}" aria-label="Subir">↑</button>` : ""}
+    <div class="cover small" data-cover="${s.id}"></div>
+    <div class="text"><div class="t">${esc(s.title)}</div><div class="s">${esc(sub)}</div></div>
+    <button class="icon-btn more" data-action="song-menu" data-id="${s.id}" data-pl="${opts.pl || ""}" data-i="${opts.i ?? ""}" aria-label="Opciones">⋯</button>
+  </li>`;
+}
+
+function groupBy(list, key) {
+  const m = new Map();
+  for (const s of list) {
+    const k = (s[key] || "").trim() || (key === "artist" ? "Artista desconocido" : key === "album" ? "Sin álbum" : "Sin género");
+    if (!m.has(k)) m.set(k, []);
+    m.get(k).push(s);
+  }
+  return [...m.entries()].sort((a, b) => byText(a[0], b[0]));
+}
+
+let ctxLists = {}; // listas de ids por contexto para reproducir
+
+function renderLibrary() {
+  const all = songList();
+  if (!all.length) {
+    return `<div class="empty">Todavía no tienes canciones.<br><br>
+      <button class="btn" data-action="import">Importar de Archivos</button>
+      <p class="hint" style="margin-top:14px">También puedes traerlas de TDownloader o convertirlas de YouTube en la pestaña <b>Añadir</b>.</p></div>`;
+  }
+  const chips = [["songs", "Canciones"], ["artists", "Artistas"], ["albums", "Álbumes"], ["genres", "Géneros"], ["favs", "Favoritas"], ["recent", "Recientes"]]
+    .map(([k, l]) => `<button class="pill${S.libFilter === k ? " active" : ""}" data-action="lib-filter" data-k="${k}">${l}</button>`).join("");
+  let body = "";
+  const list = filterSongs(all, S.query);
+  const f = S.libFilter;
+  if (f === "songs" || f === "favs" || f === "recent" || S.query) {
+    let items = list;
+    if (f === "favs" && !S.query) items = items.filter((s) => s.favorite);
+    if (f === "recent" && !S.query) items = items.sort((a, b) => b.addedAt - a.addedAt).slice(0, 100);
+    else sortedSongs(items);
+    ctxLists.lib = items.map((s) => s.id);
+    body = `<div style="display:flex;gap:8px;margin-bottom:6px">
+        <button class="pill" data-action="play-ctx" data-ctx="lib">▶ Reproducir</button>
+        <button class="pill" data-action="shuffle-ctx" data-ctx="lib">🔀 Aleatorio</button>
+        <span class="hint" style="margin-left:auto;align-self:center">${items.length} canciones</span></div>
+      <ul class="list">${items.map((s, i) => songRow(s, { ctx: "lib", i })).join("") || `<div class="empty">Nada por aquí.</div>`}</ul>`;
+  } else {
+    const key = f === "artists" ? "artist" : f === "albums" ? "album" : "genre";
+    const groups = groupBy(list, key);
+    body = `<ul class="list">${groups.map(([name, songs]) => `
+      <li class="row" data-action="open-group" data-key="${key}" data-name="${esc(name)}">
+        <div class="cover small" data-cover="${songs.find((s) => s.hasCover)?.id || ""}"></div>
+        <div class="text"><div class="t">${esc(name)}</div><div class="s">${songs.length} ${songs.length === 1 ? "canción" : "canciones"}</div></div>
+        <span class="more">›</span></li>`).join("")}</ul>`;
+  }
+  return `<input class="search" type="search" placeholder="Buscar canción, artista, álbum…" value="${esc(S.query)}" id="lib-search">
+    <div class="chips">${chips}</div>${body}`;
+}
+
+function renderGroup(key, name) {
+  const items = sortedSongs(songList().filter((s) => {
+    const v = (s[key] || "").trim();
+    return v === name || (!v && ["Artista desconocido", "Sin álbum", "Sin género"].includes(name));
+  }));
+  ctxLists.group = items.map((s) => s.id);
+  return `<div style="display:flex;gap:8px;margin-bottom:6px">
+      <button class="pill" data-action="play-ctx" data-ctx="group">▶ Reproducir</button>
+      <button class="pill" data-action="shuffle-ctx" data-ctx="group">🔀 Aleatorio</button>
+      <button class="pill" data-action="group-to-list">＋ A una lista</button></div>
+    <ul class="list">${items.map((s, i) => songRow(s, { ctx: "group", i })).join("")}</ul>`;
+}
+
+function renderPlaylists() {
+  const favCount = songList().filter((s) => s.favorite).length;
+  const tiles = S.playlists.map((p) => {
+    const first = p.songIds.find((id) => S.songs.get(id)?.hasCover);
+    return `<button class="tile" data-action="open-playlist" data-id="${p.id}">
+      <div class="cover" data-cover="${first || ""}"></div>
+      <div class="t">${esc(p.name)}</div><div class="s">${p.songIds.length} canciones</div></button>`;
+  }).join("");
+  return `<button class="btn" data-action="new-playlist">＋ Nueva lista</button>
+    <div class="section-title">Tus listas</div>
+    <div class="grid">
+      <button class="tile" data-action="open-favs"><div class="cover" style="background:linear-gradient(135deg,#450af5,#c4efd9)"></div>
+        <div class="t">Favoritas ♥</div><div class="s">${favCount} canciones</div></button>
+      ${tiles}
+    </div>
+    ${S.playlists.length ? "" : `<p class="hint" style="margin-top:16px">Crea una lista y añade canciones desde el botón ⋯ de cada canción.</p>`}`;
+}
+
+function renderPlaylist(id) {
+  const p = S.playlists.find((x) => x.id === id);
+  if (!p) return `<div class="empty">Esta lista ya no existe.</div>`;
+  const items = p.songIds.map((sid) => S.songs.get(sid)).filter(Boolean);
+  ctxLists.pl = items.map((s) => s.id);
+  const total = items.reduce((a, s) => a + (s.duration || 0), 0);
+  return `<p class="hint">${items.length} canciones · ${Math.round(total / 60)} min</p>
+    <div style="display:flex;gap:8px;margin-bottom:6px;flex-wrap:wrap">
+      <button class="pill" data-action="play-ctx" data-ctx="pl">▶ Reproducir</button>
+      <button class="pill" data-action="shuffle-ctx" data-ctx="pl">🔀 Aleatorio</button>
+      <button class="pill" data-action="add-songs-to" data-id="${p.id}">＋ Añadir canciones</button>
+    </div>
+    <ul class="list">${items.map((s, i) => songRow(s, { ctx: "pl", i, pl: p.id, handle: S.reorder })).join("") ||
+      `<div class="empty">Lista vacía. Pulsa «Añadir canciones».</div>`}</ul>`;
+}
+
+function renderFavs() {
+  const items = sortedSongs(songList().filter((s) => s.favorite));
+  ctxLists.favs = items.map((s) => s.id);
+  return `<div style="display:flex;gap:8px;margin-bottom:6px">
+      <button class="pill" data-action="play-ctx" data-ctx="favs">▶ Reproducir</button>
+      <button class="pill" data-action="shuffle-ctx" data-ctx="favs">🔀 Aleatorio</button></div>
+    <ul class="list">${items.map((s, i) => songRow(s, { ctx: "favs", i })).join("") ||
+      `<div class="empty">Marca canciones con ♡ para verlas aquí.</div>`}</ul>`;
+}
+
+function playlistOptions(selected) {
+  return `<option value="">— Ninguna (solo biblioteca) —</option>` +
+    S.playlists.map((p) => `<option value="${p.id}"${p.id === selected ? " selected" : ""}>${esc(p.name)}</option>`).join("") +
+    `<option value="__new">＋ Crear lista nueva…</option>`;
+}
+
+function renderAdd() {
+  const server = S.settings.serverUrl;
+  return `
+  <div class="card">
+    <h3>📁 Canciones (Archivos y TDownloader)</h3>
+    <p>Se abre directamente la app Archivos. Toca <b>Explorar</b> (abajo), entra en <b>En mi iPhone</b> y busca la carpeta <b>TDownloader</b> (o donde tengas la música). Toca <b>Seleccionar</b> arriba para coger varias a la vez y luego <b>Abrir</b>.</p>
+    <label class="field">Añadir también a la lista
+      <select id="import-target">${playlistOptions(S.settings.targetPlaylist)}</select></label>
+    <button class="btn" data-action="import" data-kind="audio">Elegir canciones</button>
+    <button class="btn secondary" data-action="import" data-kind="video">Elegir vídeos (Fototeca o Archivos)</button>
+  </div>
+  <div class="card">
+    <h3>⬇️ ¿No ves la carpeta TDownloader?</h3>
+    <p>1. Abre <b>TDownloader</b> y busca la descarga.</p>
+    <p>2. Toca compartir / exportar (o mantén pulsado el archivo) y elige <b>Guardar en Archivos</b>. Guárdalo en <b>En mi iPhone</b>.</p>
+    <p>3. Vuelve a Pacofy y pulsa <b>Elegir canciones</b>.</p>
+    <p>Si en TDownloader solo sale <b>Guardar vídeo</b>, se guarda en Fotos: entonces usa <b>Elegir vídeos</b> › <b>Fototeca</b>.</p>
+  </div>
+  <div class="card">
+    <h3>▶️ Desde YouTube</h3>
+    <p>Pega enlaces de YouTube o escribe nombres de canciones, <b>una por línea</b> (por ejemplo: <i>Rosalía - Despechá</i>). Se buscan, se convierten a mp3 en tu PC y se guardan aquí.</p>
+    ${server ? "" : `<p style="color:var(--danger)">Primero conecta tu PC en Ajustes.</p>`}
+    <textarea id="yt-input" placeholder="https://youtu.be/...&#10;Estopa - La raja de tu falda&#10;Melendi - Caminando por la vida"></textarea>
+    <label class="field">Añadir a la lista
+      <select id="yt-target">${playlistOptions(S.settings.targetPlaylist)}</select></label>
+    <button class="btn" data-action="yt-go" ${server ? "" : "disabled"}>Buscar y convertir</button>
+    <div id="jobs">${renderJobs()}</div>
+  </div>`;
+}
+
+function renderJobs() {
+  if (!S.jobs.length) return "";
+  return `<div class="section-title" style="font-size:15px">Conversiones</div>` + S.jobs.map((j) => {
+    const label = { en_cola: "En cola", descargando: "Descargando…", convirtiendo: "Convirtiendo a mp3…", guardando: "Guardando en el iPhone…", listo: "✓ Añadida", error: "Error: " + (j.error || "") }[j.status] || j.status;
+    return `<div class="job${j.status === "error" ? " error" : ""}"><div class="text">
+      <div class="t">${esc(j.status === "listo" ? `${j.artist ? j.artist + " - " : ""}${j.title}` : j.input)}</div>
+      <div class="s">${esc(label)}</div>
+      ${j.status !== "listo" && j.status !== "error" ? `<div class="bar"><div style="width:${j.progress || 3}%"></div></div>` : ""}
+      </div></div>`;
+  }).join("") + (S.jobs.some((j) => j.status === "listo" || j.status === "error") ? `<button class="pill" style="margin-top:8px" data-action="clear-jobs">Limpiar terminadas</button>` : "");
+}
+
+function renderSettings() {
+  return `
+  <div class="card">
+    <h3>💻 Tu PC (para YouTube)</h3>
+    <p>Dirección que aparece al abrir Pacofy en el PC. Ejemplo: <i>https://gt2-pro.tu-red.ts.net</i></p>
+    <input id="server-url" type="url" placeholder="https://..." value="${esc(S.settings.serverUrl)}" autocapitalize="off" autocorrect="off">
+    <button class="btn" data-action="save-server">Guardar y probar</button>
+    <p id="server-status" class="hint" style="margin-top:10px"></p>
+  </div>
+  <div class="card">
+    <h3>📦 Espacio</h3>
+    <p id="storage-info">Calculando…</p>
+    <p class="hint">Las canciones se guardan dentro de Pacofy, en el iPhone. Funcionan sin internet.</p>
+  </div>
+  <div class="card">
+    <h3>Copia de las listas</h3>
+    <p>Guarda tus listas y la clasificación (no el audio) en un archivo, por si acaso.</p>
+    <button class="btn secondary" data-action="export">Exportar listas</button>
+    <button class="btn secondary" data-action="import-backup">Restaurar desde archivo</button>
+  </div>
+  <div class="card">
+    <button class="btn danger" data-action="wipe">Borrar todo</button>
+  </div>
+  <p class="hint" style="text-align:center">Pacofy 1.0</p>`;
+}
+
+async function fillStorage() {
+  const el = $("#storage-info");
+  if (!el) return;
+  const songs = songList();
+  const used = songs.reduce((a, s) => a + (s.size || 0), 0);
+  let txt = `${songs.length} canciones · ${fmtSize(used)}`;
+  try {
+    const est = await navigator.storage?.estimate?.();
+    if (est?.quota) txt += ` · Libre para Pacofy: ~${fmtSize(Math.max(0, est.quota - est.usage))}`;
+    const persisted = await navigator.storage?.persisted?.();
+    if (persisted === false) txt += "<br><span class='hint'>Consejo: instala Pacofy en la pantalla de inicio para que iOS no borre nada.</span>";
+  } catch { /* nada */ }
+  el.innerHTML = txt;
+}
+
+function render() {
+  const top = S.stack[S.stack.length - 1];
+  let title, html, action = false;
+  if (top?.type === "group") { title = top.name; html = renderGroup(top.key, top.name); }
+  else if (top?.type === "playlist") {
+    const p = S.playlists.find((x) => x.id === top.id);
+    title = p?.name || "Lista"; html = renderPlaylist(top.id); action = true;
+  }
+  else if (top?.type === "favs") { title = "Favoritas"; html = renderFavs(); }
+  else if (S.tab === "library") { title = "Biblioteca"; html = renderLibrary(); }
+  else if (S.tab === "playlists") { title = "Listas"; html = renderPlaylists(); }
+  else if (S.tab === "add") { title = "Añadir"; html = renderAdd(); }
+  else { title = "Ajustes"; html = renderSettings(); }
+  $("#view-title").textContent = title;
+  $("#btn-back").classList.toggle("hidden", !S.stack.length);
+  $("#btn-header-action").classList.toggle("hidden", !action);
+  $("#view").innerHTML = html;
+  document.querySelectorAll("#view [data-cover]").forEach((el) => setCover(el, el.dataset.cover));
+  const search = $("#lib-search");
+  if (search) {
+    search.addEventListener("input", () => {
+      S.query = search.value;
+      const pos = search.selectionStart;
+      render();
+      const s2 = $("#lib-search"); s2.focus(); s2.setSelectionRange(pos, pos);
+    });
+  }
+  if (S.tab === "settings" && !top) fillStorage();
+}
+
+function go(tab) {
+  S.tab = tab; S.stack = []; S.reorder = false;
+  document.querySelectorAll(".tabs button").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
+  render(); window.scrollTo(0, 0);
+}
+function push(v) { S.stack.push(v); S.reorder = false; render(); window.scrollTo(0, 0); }
+
+// ---------- Hojas (menús) ----------
+function sheet(html) {
+  $("#sheet").innerHTML = html;
+  $("#sheet").classList.remove("hidden");
+  $("#sheet-backdrop").classList.remove("hidden");
+}
+function closeSheet() {
+  $("#sheet").classList.add("hidden");
+  $("#sheet").innerHTML = "";
+  $("#sheet-backdrop").classList.add("hidden");
+}
+
+function songMenu(id, plId, i) {
+  const s = S.songs.get(id);
+  if (!s) return;
+  sheet(`<h2>${esc(s.title)}</h2><p class="hint">${esc(s.artist || "Artista desconocido")}</p>
+    <button class="opt" data-action="m-next" data-id="${id}">Sonar a continuación</button>
+    <button class="opt" data-action="m-queue" data-id="${id}">Añadir a la cola</button>
+    <button class="opt" data-action="m-addlist" data-id="${id}">Añadir a una lista…</button>
+    <button class="opt" data-action="m-fav" data-id="${id}">${s.favorite ? "Quitar de favoritas" : "Añadir a favoritas ♥"}</button>
+    <button class="opt" data-action="m-edit" data-id="${id}">Editar (título, artista, género…)</button>
+    ${s.artist ? `<button class="opt" data-action="m-artist" data-id="${id}">Ver artista</button>` : ""}
+    ${plId ? `<button class="opt danger" data-action="m-remove-pl" data-pl="${plId}" data-i="${i}">Quitar de esta lista</button>` : ""}
+    <button class="opt danger" data-action="m-delete" data-id="${id}">Borrar del iPhone</button>`);
+}
+
+function pickPlaylistSheet(ids) {
+  sheet(`<h2>Añadir a lista</h2>
+    <button class="opt" data-action="pick-new" data-ids="${ids.join(",")}">＋ Nueva lista…</button>
+    ${S.playlists.map((p) => `<button class="opt" data-action="pick-pl" data-pl="${p.id}" data-ids="${ids.join(",")}">${esc(p.name)} <span class="hint">(${p.songIds.length})</span></button>`).join("")}`);
+}
+
+function editSheet(id) {
+  const s = S.songs.get(id);
+  const genres = [...new Set(songList().map((x) => x.genre).filter(Boolean))].sort(byText);
+  const artists = [...new Set(songList().map((x) => x.artist).filter(Boolean))].sort(byText);
+  sheet(`<h2>Editar canción</h2>
+    <label class="field">Título<input id="e-title" value="${esc(s.title)}"></label>
+    <label class="field">Artista<input id="e-artist" value="${esc(s.artist)}" list="dl-artists"></label>
+    <label class="field">Álbum<input id="e-album" value="${esc(s.album)}"></label>
+    <label class="field">Género<input id="e-genre" value="${esc(s.genre)}" list="dl-genres" placeholder="Pop, Rock, Flamenco…"></label>
+    <datalist id="dl-genres">${genres.map((g) => `<option value="${esc(g)}">`).join("")}</datalist>
+    <datalist id="dl-artists">${artists.map((g) => `<option value="${esc(g)}">`).join("")}</datalist>
+    <button class="btn" data-action="e-save" data-id="${id}">Guardar</button>
+    <button class="btn secondary" data-action="close-sheet">Cancelar</button>`);
+}
+
+function addSongsSheet(plId) {
+  const p = S.playlists.find((x) => x.id === plId);
+  const items = sortedSongs(songList());
+  sheet(`<h2>Añadir a «${esc(p.name)}»</h2>
+    <input class="search" type="search" id="pick-search" placeholder="Buscar…">
+    <ul class="list" id="pick-list">${items.map((s) => `<li class="row" data-search="${esc(norm(s.title + " " + s.artist))}">
+      <label style="display:flex;gap:12px;align-items:center;width:100%">
+        <input type="checkbox" value="${s.id}" ${p.songIds.includes(s.id) ? "checked disabled" : ""} style="width:22px;height:22px">
+        <div class="text"><div class="t">${esc(s.title)}</div><div class="s">${esc(s.artist)}</div></div></label></li>`).join("")}</ul>
+    <button class="btn" data-action="pick-save" data-pl="${plId}">Añadir seleccionadas</button>`);
+  $("#pick-search").addEventListener("input", (e) => {
+    const n = norm(e.target.value);
+    document.querySelectorAll("#pick-list li").forEach((li) => li.classList.toggle("hidden", !li.dataset.search.includes(n)));
+  });
+}
+
+function playlistMenu(id) {
+  const p = S.playlists.find((x) => x.id === id);
+  sheet(`<h2>${esc(p.name)}</h2>
+    <button class="opt" data-action="pl-rename" data-id="${id}">Cambiar nombre</button>
+    <button class="opt" data-action="pl-reorder" data-id="${id}">${S.reorder ? "Terminar de ordenar" : "Ordenar canciones"}</button>
+    <button class="opt" data-action="pl-sort" data-id="${id}">Ordenar por artista</button>
+    <button class="opt danger" data-action="pl-delete" data-id="${id}">Borrar lista</button>`);
+}
+
+function queueSheet() {
+  const items = P.queue.map((id, i) => ({ s: S.songs.get(id), i })).filter((x) => x.s && x.i >= P.index);
+  sheet(`<h2>Cola</h2><ul class="list">${items.map(({ s, i }) => `<li class="row${i === P.index ? " playing" : ""}" data-action="q-jump" data-i="${i}">
+    <div class="text"><div class="t">${esc(s.title)}</div><div class="s">${esc(s.artist)}</div></div></li>`).join("")}</ul>`);
+}
+
+async function ask(title, value = "") {
+  return new Promise((resolve) => {
+    sheet(`<h2>${esc(title)}</h2><input id="ask-input" value="${esc(value)}">
+      <button class="btn" id="ask-ok">Aceptar</button><button class="btn secondary" id="ask-cancel">Cancelar</button>`);
+    const inp = $("#ask-input");
+    setTimeout(() => inp.focus(), 50);
+    $("#ask-ok").onclick = () => { closeSheet(); resolve(inp.value.trim()); };
+    $("#ask-cancel").onclick = () => { closeSheet(); resolve(null); };
+    inp.onkeydown = (e) => { if (e.key === "Enter") $("#ask-ok").click(); };
+  });
+}
+
+async function confirmSheet(title, okLabel) {
+  return new Promise((resolve) => {
+    sheet(`<h2>${esc(title)}</h2><button class="btn danger" id="c-ok">${esc(okLabel)}</button><button class="btn secondary" id="c-no">Cancelar</button>`);
+    $("#c-ok").onclick = () => { closeSheet(); resolve(true); };
+    $("#c-no").onclick = () => { closeSheet(); resolve(false); };
+  });
+}
+
+async function resolveTarget(selectEl) {
+  let v = selectEl?.value || "";
+  if (v === "__new") {
+    const name = await ask("Nombre de la nueva lista");
+    if (!name) return null;
+    v = (await createPlaylist(name)).id;
+  }
+  S.settings.targetPlaylist = v;
+  saveSettings();
+  return v;
+}
+
+// ---------- YouTube (vía PC) ----------
+function serverBase() { return (S.settings.serverUrl || "").replace(/\/+$/, ""); }
+
+async function startYoutube() {
+  const lines = ($("#yt-input").value || "").split(/\n+/).map((l) => l.trim()).filter(Boolean);
+  if (!lines.length) return toast("Escribe al menos un enlace o una canción");
+  const target = await resolveTarget($("#yt-target"));
+  if (target === null) return;
+  let res;
+  try {
+    const r = await fetch(serverBase() + "/api/jobs", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ items: lines }),
+    });
+    res = await r.json();
+    if (!r.ok) throw new Error(res.error || r.status);
+  } catch (e) {
+    return toast("No puedo conectar con el PC. ¿Está encendido y Pacofy abierto?", 4000);
+  }
+  for (const j of res.jobs) {
+    S.jobs.unshift({ ...j, target, input: j.input });
+  }
+  $("#yt-input").value = "";
+  render();
+  pollJobs();
+}
+
+let polling = false;
+async function pollJobs() {
+  if (polling) return;
+  polling = true;
+  try {
+    while (S.jobs.some((j) => ["en_cola", "descargando", "convirtiendo"].includes(j.status))) {
+      for (const j of S.jobs.filter((j) => ["en_cola", "descargando", "convirtiendo"].includes(j.status))) {
+        try {
+          const r = await fetch(`${serverBase()}/api/jobs/${j.id}`);
+          if (!r.ok) throw new Error();
+          const data = await r.json();
+          Object.assign(j, { ...data, target: j.target });
+          if (data.status === "listo") await saveJob(j);
+        } catch { /* reintenta luego */ }
+      }
+      refreshJobs();
+      await new Promise((r) => setTimeout(r, 1500));
+    }
+  } finally {
+    polling = false;
+    refreshJobs();
+  }
+}
+
+async function saveJob(j) {
+  j.status = "guardando";
+  refreshJobs();
+  try {
+    const r = await fetch(`${serverBase()}/api/files/${j.id}.mp3`);
+    if (!r.ok) throw new Error("descarga");
+    const blob = new Blob([await r.arrayBuffer()], { type: "audio/mpeg" });
+    let cover = null;
+    if (j.has_cover) {
+      const c = await fetch(`${serverBase()}/api/files/${j.id}.jpg`).catch(() => null);
+      if (c?.ok) cover = new Blob([await c.arrayBuffer()], { type: "image/jpeg" });
+    }
+    const song = {
+      id: uid(), title: cleanYoutubeTitle(j.title || j.input), artist: j.artist || "", album: j.album || "", genre: "",
+      favorite: false, duration: j.duration || 0, size: blob.size, fileName: `${j.artist} - ${j.title}.mp3`,
+      mime: "audio/mpeg", isVideo: false, source: "youtube", sourceUrl: j.source_url || "", hasCover: !!cover,
+      addedAt: Date.now(), plays: 0,
+    };
+    await db.addSong(song, blob, cover);
+    S.songs.set(song.id, song);
+    if (cover) loadCover(song.id);
+    if (j.target) await addToPlaylist(j.target, [song.id], true);
+    j.status = "listo";
+  } catch (e) {
+    j.status = "error";
+    j.error = e?.name === "QuotaExceededError" ? "No queda espacio en el iPhone" : "No se pudo guardar en el iPhone";
+  }
+}
+
+function refreshJobs() {
+  const el = $("#jobs");
+  if (el) el.innerHTML = renderJobs();
+}
+
+async function testServer() {
+  const st = $("#server-status");
+  const base = serverBase();
+  if (!base) { st.textContent = ""; return; }
+  st.innerHTML = `<span class="status-dot"></span>Probando…`;
+  try {
+    const r = await fetch(base + "/api/status", { cache: "no-store" });
+    const d = await r.json();
+    if (!d.ffmpeg) st.innerHTML = `<span class="status-dot bad"></span>Conectado, pero al PC le falta ffmpeg.`;
+    else st.innerHTML = `<span class="status-dot ok"></span>¡Conectado con tu PC!`;
+  } catch {
+    st.innerHTML = `<span class="status-dot bad"></span>No responde. Comprueba que el PC está encendido con Pacofy abierto${location.protocol === "https:" && base.startsWith("http:") ? ", y usa la dirección https" : ""}.`;
+  }
+}
+
+// ---------- Copias ----------
+async function exportBackup() {
+  const data = {
+    app: "pacofy", version: 1, date: new Date().toISOString(),
+    songs: songList().map(({ id, title, artist, album, genre, favorite, fileName, size, sourceUrl }) => ({ id, title, artist, album, genre, favorite, fileName, size, sourceUrl })),
+    playlists: S.playlists,
+  };
+  const blob = new Blob([JSON.stringify(data, null, 1)], { type: "application/json" });
+  const file = new File([blob], `pacofy-listas-${new Date().toISOString().slice(0, 10)}.json`, { type: "application/json" });
+  if (navigator.canShare?.({ files: [file] })) {
+    try { await navigator.share({ files: [file], title: "Copia de Pacofy" }); return; } catch { /* cancelado */ }
+  }
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob); a.download = file.name; a.click();
+}
+
+async function importBackup(file) {
+  try {
+    const data = JSON.parse(await file.text());
+    if (data.app !== "pacofy") throw new Error();
+    // Enlaza por id; si no, por nombre de archivo + tamaño
+    const byKey = new Map(songList().map((s) => [s.fileName + "|" + s.size, s]));
+    const idMap = new Map();
+    for (const b of data.songs) {
+      const s = S.songs.get(b.id) || byKey.get(b.fileName + "|" + b.size);
+      if (!s) continue;
+      idMap.set(b.id, s.id);
+      Object.assign(s, { title: b.title, artist: b.artist, album: b.album, genre: b.genre, favorite: b.favorite });
+      await saveSong(s);
+    }
+    for (const p of data.playlists) {
+      const ids = p.songIds.map((x) => idMap.get(x)).filter(Boolean);
+      let mine = S.playlists.find((x) => x.id === p.id || x.name === p.name);
+      if (!mine) { mine = { id: p.id, name: p.name, songIds: [], createdAt: p.createdAt || Date.now() }; S.playlists.push(mine); }
+      for (const id of ids) if (!mine.songIds.includes(id)) mine.songIds.push(id);
+      await savePlaylist(mine);
+    }
+    toast(`Restauradas ${data.playlists.length} listas`);
+    render();
+  } catch {
+    toast("Ese archivo no es una copia de Pacofy");
+  }
+}
+
+// ---------- Eventos ----------
+document.addEventListener("click", async (e) => {
+  const el = e.target.closest("[data-action]");
+  if (!el) return;
+  const a = el.dataset.action;
+  const id = el.dataset.id;
+  if (a !== "play") e.stopPropagation();
+  switch (a) {
+    case "play": {
+      const ctx = el.dataset.ctx;
+      const list = ctxLists[ctx] || [el.dataset.id];
+      playList(list, Number(el.dataset.i) || 0);
+      break;
+    }
+    case "play-ctx": playList(ctxLists[el.dataset.ctx] || [], 0); break;
+    case "shuffle-ctx": {
+      const l = (ctxLists[el.dataset.ctx] || []).slice();
+      if (l.length) { shuffleInPlace(l); P.shuffle = true; P.original = ctxLists[el.dataset.ctx].slice(); P.queue = l; P.index = 0; loadCurrent(true); }
+      break;
+    }
+    case "lib-filter": S.libFilter = el.dataset.k; S.query = ""; render(); break;
+    case "open-group": push({ type: "group", key: el.dataset.key, name: el.dataset.name }); break;
+    case "open-playlist": push({ type: "playlist", id }); break;
+    case "open-favs": push({ type: "favs" }); break;
+    case "group-to-list": pickPlaylistSheet(ctxLists.group); break;
+    case "import": {
+      const sel = $("#import-target");
+      const target = sel ? await resolveTarget(sel) : "";
+      if (target === null) return;
+      importFiles._target = target;
+      const fi = $("#file-input");
+      // Solo audio: iOS abre directamente Archivos. Con vídeo: ofrece Fototeca, cámara o Archivos.
+      fi.accept = el.dataset.kind === "video"
+        ? "video/*,.mp4,.mov,.m4v,.webm"
+        : "audio/*,.mp3,.m4a,.aac,.wav,.flac,.ogg,.opus,.aiff";
+      fi.click();
+      break;
+    }
+    case "new-playlist": {
+      const name = await ask("Nombre de la lista");
+      if (name) { const p = await createPlaylist(name); push({ type: "playlist", id: p.id }); }
+      break;
+    }
+    case "add-songs-to": addSongsSheet(id); break;
+    case "song-menu": songMenu(id, el.dataset.pl, el.dataset.i); break;
+    case "move-up": {
+      const top = S.stack[S.stack.length - 1];
+      const p = S.playlists.find((x) => x.id === top.id);
+      const i = Number(el.dataset.i);
+      const realIds = p.songIds.filter((x) => S.songs.has(x));
+      if (i > 0) { [realIds[i - 1], realIds[i]] = [realIds[i], realIds[i - 1]]; p.songIds = realIds; await savePlaylist(p); render(); }
+      break;
+    }
+    case "m-next": closeSheet(); playNext(id); break;
+    case "m-queue": closeSheet(); addToQueue(id); break;
+    case "m-addlist": pickPlaylistSheet([id]); break;
+    case "m-fav": {
+      const s = S.songs.get(id); s.favorite = !s.favorite; await saveSong(s); closeSheet(); render(); updatePlayerUI();
+      toast(s.favorite ? "Añadida a favoritas ♥" : "Quitada de favoritas"); break;
+    }
+    case "m-edit": editSheet(id); break;
+    case "m-artist": { const s = S.songs.get(id); closeSheet(); S.tab = "library"; S.stack = [{ type: "group", key: "artist", name: s.artist }]; go_tabsOnly("library"); render(); break; }
+    case "m-remove-pl": {
+      const p = S.playlists.find((x) => x.id === el.dataset.pl);
+      const realIds = p.songIds.filter((x) => S.songs.has(x));
+      realIds.splice(Number(el.dataset.i), 1); p.songIds = realIds; await savePlaylist(p); closeSheet(); render(); break;
+    }
+    case "m-delete": {
+      const s = S.songs.get(id);
+      if (!(await confirmSheet(`¿Borrar «${s.title}» del iPhone?`, "Borrar"))) return;
+      if (current()?.id === id) { audio.pause(); P.queue.splice(P.index, 1); P.index = Math.min(P.index, P.queue.length - 1); if (P.index < 0) { P.queue = []; audio.removeAttribute("src"); } }
+      await db.deleteSong(id);
+      S.songs.delete(id);
+      S.playlists.forEach((p) => { p.songIds = p.songIds.filter((x) => x !== id); });
+      render(); updatePlayerUI(); toast("Borrada"); break;
+    }
+    case "pick-new": {
+      const ids = el.dataset.ids.split(",");
+      const name = await ask("Nombre de la lista");
+      if (name) { const p = await createPlaylist(name); await addToPlaylist(p.id, ids); render(); }
+      break;
+    }
+    case "pick-pl": await addToPlaylist(el.dataset.pl, el.dataset.ids.split(",")); closeSheet(); render(); break;
+    case "pick-save": {
+      const ids = [...document.querySelectorAll("#pick-list input:checked:not(:disabled)")].map((c) => c.value);
+      await addToPlaylist(el.dataset.pl, ids, true); closeSheet(); render(); toast(`${ids.length} añadidas`); break;
+    }
+    case "e-save": {
+      const s = S.songs.get(id);
+      s.title = $("#e-title").value.trim() || s.title;
+      s.artist = $("#e-artist").value.trim();
+      s.album = $("#e-album").value.trim();
+      s.genre = $("#e-genre").value.trim();
+      await saveSong(s); closeSheet(); render(); updatePlayerUI(); updateMediaSession(); toast("Guardado"); break;
+    }
+    case "close-sheet": closeSheet(); break;
+    case "pl-rename": {
+      const p = S.playlists.find((x) => x.id === id);
+      const name = await ask("Nuevo nombre", p.name);
+      if (name) { p.name = name; await savePlaylist(p); render(); }
+      break;
+    }
+    case "pl-reorder": S.reorder = !S.reorder; closeSheet(); render(); break;
+    case "pl-sort": {
+      const p = S.playlists.find((x) => x.id === id);
+      p.songIds = p.songIds.filter((x) => S.songs.has(x)).sort((x, y) => {
+        const a1 = S.songs.get(x), b1 = S.songs.get(y);
+        return byText(a1.artist || "~", b1.artist || "~") || byText(a1.title, b1.title);
+      });
+      await savePlaylist(p); closeSheet(); render(); break;
+    }
+    case "pl-delete": {
+      const p = S.playlists.find((x) => x.id === id);
+      if (!(await confirmSheet(`¿Borrar la lista «${p.name}»? Las canciones no se borran.`, "Borrar lista"))) return;
+      await db.del("playlists", id);
+      S.playlists = S.playlists.filter((x) => x.id !== id);
+      S.stack.pop(); render(); break;
+    }
+    case "q-jump": P.index = Number(el.dataset.i); closeSheet(); loadCurrent(true); break;
+    case "yt-go": startYoutube(); break;
+    case "clear-jobs": S.jobs = S.jobs.filter((j) => !["listo", "error"].includes(j.status)); refreshJobs(); break;
+    case "save-server": {
+      let v = $("#server-url").value.trim();
+      if (v && !/^https?:\/\//i.test(v)) v = "https://" + v;
+      S.settings.serverUrl = v.replace(/\/+$/, ""); await saveSettings();
+      $("#server-url").value = S.settings.serverUrl;
+      testServer(); break;
+    }
+    case "export": exportBackup(); break;
+    case "import-backup": $("#backup-input").click(); break;
+    case "wipe": {
+      if (!(await confirmSheet("¿Borrar TODAS las canciones y listas del iPhone?", "Sí, borrar todo"))) return;
+      audio.pause(); audio.removeAttribute("src"); P.queue = []; P.index = -1;
+      await db.clearAll(); S.songs.clear(); S.playlists = []; render(); updatePlayerUI(); toast("Todo borrado"); break;
+    }
+  }
+});
+
+function go_tabsOnly(tab) {
+  document.querySelectorAll(".tabs button").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
+}
+
+document.querySelectorAll(".tabs button").forEach((b) => b.addEventListener("click", () => go(b.dataset.tab)));
+$("#btn-back").addEventListener("click", () => { S.stack.pop(); S.reorder = false; render(); });
+$("#btn-header-action").addEventListener("click", () => {
+  const top = S.stack[S.stack.length - 1];
+  if (top?.type === "playlist") playlistMenu(top.id);
+});
+$("#sheet-backdrop").addEventListener("click", closeSheet);
+$("#file-input").addEventListener("change", async (e) => {
+  const files = e.target.files;
+  await importFiles(files, importFiles._target || "");
+  e.target.value = "";
+});
+$("#backup-input").addEventListener("change", async (e) => {
+  if (e.target.files[0]) await importBackup(e.target.files[0]);
+  e.target.value = "";
+});
+
+// Reproductor
+const openPlayer = () => { $("#player").classList.remove("hidden"); $("#player").setAttribute("aria-hidden", "false"); };
+const closePlayer = () => { $("#player").classList.add("hidden"); $("#player").setAttribute("aria-hidden", "true"); };
+$("#mini-open").addEventListener("click", openPlayer);
+$("#mini-cover").addEventListener("click", openPlayer);
+$("#player-close").addEventListener("click", closePlayer);
+let touchY = null;
+$("#player").addEventListener("touchstart", (e) => { touchY = e.touches[0].clientY; }, { passive: true });
+$("#player").addEventListener("touchend", (e) => {
+  if (touchY != null && e.changedTouches[0].clientY - touchY > 120 && e.target.id !== "seek") closePlayer();
+  touchY = null;
+});
+$("#mini-play").addEventListener("click", togglePlay);
+$("#mini-next").addEventListener("click", () => next());
+$("#btn-play").addEventListener("click", togglePlay);
+$("#btn-next").addEventListener("click", () => next());
+$("#btn-prev").addEventListener("click", prev);
+$("#btn-shuffle").addEventListener("click", toggleShuffle);
+$("#btn-repeat").addEventListener("click", cycleRepeat);
+$("#player-fav").addEventListener("click", async () => {
+  const s = current(); if (!s) return;
+  s.favorite = !s.favorite; await saveSong(s); updatePlayerUI(); render();
+});
+$("#player-edit").addEventListener("click", () => current() && editSheet(current().id));
+$("#player-addlist").addEventListener("click", () => current() && pickPlaylistSheet([current().id]));
+$("#player-queue").addEventListener("click", queueSheet);
+const seek = $("#seek");
+seek.addEventListener("input", () => { seeking = true; const d = audio.duration || 0; $("#t-cur").textContent = fmt((seek.value / 1000) * d); });
+seek.addEventListener("change", () => { const d = audio.duration || 0; if (d) audio.currentTime = (seek.value / 1000) * d; seeking = false; });
+
+audio.addEventListener("timeupdate", updateProgress);
+audio.addEventListener("play", updatePlayerUI);
+audio.addEventListener("pause", updatePlayerUI);
+audio.addEventListener("ended", () => next(true));
+audio.addEventListener("error", () => {
+  if (!audio.getAttribute("src")) return;
+  const s = current();
+  toast(`No se puede reproducir «${s?.title || ""}». Saltando…`);
+  setTimeout(() => next(true), 800);
+});
+
+// ---------- Arranque ----------
+(async function start() {
+  try {
+    await load();
+  } catch (e) {
+    $("#view").innerHTML = `<div class="empty">No se pudo abrir el almacenamiento (${esc(e.message)}). Si estás en modo privado de Safari, ábrelo en modo normal.</div>`;
+    return;
+  }
+  navigator.storage?.persist?.().catch(() => {});
+  setupMediaSession();
+  render();
+  updatePlayerUI();
+  if ("serviceWorker" in navigator && location.protocol !== "file:") {
+    navigator.serviceWorker.register("sw.js").catch((e) => console.warn("SW", e));
+  }
+})();
