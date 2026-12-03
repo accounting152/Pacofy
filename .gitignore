@@ -1,3 +1,4 @@
 server/.venv/
 server/descargas/
 __pycache__/
+server/clave_claude.txt

@@ -605,6 +605,10 @@ function renderAdd() {
     <label class="field">Añadir a la lista
       <select id="yt-target">${playlistOptions(S.settings.targetPlaylist)}</select></label>
     <button class="btn" data-action="yt-go" ${server ? "" : "disabled"}>Buscar y convertir</button>
+    <div style="display:flex;gap:8px">
+      <button class="btn secondary" style="flex:1" data-action="ai-suggest" ${server ? "" : "disabled"}>✨ Sugerencias</button>
+      <button class="btn secondary" style="flex:1" data-action="ai-params" ${server ? "" : "disabled"}>🎯 Parámetros</button>
+    </div>
     <div id="jobs">${renderJobs()}</div>
   </div>`;
 }
@@ -644,7 +648,7 @@ function renderSettings() {
   <div class="card">
     <button class="btn danger" data-action="wipe">Borrar todo</button>
   </div>
-  <p class="hint" style="text-align:center">Pacofy 1.3</p>`;
+  <p class="hint" style="text-align:center">Pacofy 1.4</p>`;
 }
 
 async function fillStorage() {
@@ -825,8 +829,8 @@ async function resolveTarget(selectEl) {
 // ---------- YouTube (vía PC) ----------
 function serverBase() { return (S.settings.serverUrl || "").replace(/\/+$/, ""); }
 
-async function startYoutube() {
-  const lines = ($("#yt-input").value || "").split(/\n+/).map((l) => l.trim()).filter(Boolean);
+async function startYoutube(fromLines) {
+  const lines = fromLines || ($("#yt-input").value || "").split(/\n+/).map((l) => l.trim()).filter(Boolean);
   if (!lines.length) return toast("Escribe al menos un enlace o una canción");
   const target = await resolveTarget($("#yt-target"));
   if (target === null) return;
@@ -843,9 +847,57 @@ async function startYoutube() {
   for (const j of res.jobs) {
     S.jobs.unshift({ ...j, target, input: j.input });
   }
-  $("#yt-input").value = "";
+  if (!fromLines) $("#yt-input").value = "";
   render();
   pollJobs();
+}
+
+// ---------- Sugerencias y Parámetros (IA en el PC) ----------
+let aiResults = [];
+async function askAI(mode, request = "") {
+  if (!serverBase()) return toast("Primero conecta tu PC en Ajustes");
+  sheet(`<h2>${mode === "suggest" ? "✨ Sugerencias" : "🎯 Parámetros"}</h2>
+    <div class="lmsg" style="color:var(--muted);text-align:center;padding:30px 0">Pensando canciones para ti…<br>Tarda unos segundos.</div>`);
+  const library = songList().map((x) => ({ a: x.artist, t: x.title, g: x.genre }));
+  let data;
+  try {
+    const r = await fetch(serverBase() + "/api/ai", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ mode, request, library }),
+    });
+    data = await r.json();
+    if (!r.ok) throw new Error(data.error || `Error ${r.status}`);
+  } catch (e) {
+    const msg = e instanceof TypeError ? "No puedo conectar con el PC. ¿Está encendido y Pacofy abierto?" : e.message;
+    sheet(`<h2>Vaya</h2><p class="hint" style="font-size:15px">${esc(msg)}</p><button class="btn secondary" data-action="close-sheet">Cerrar</button>`);
+    return;
+  }
+  aiResults = data.songs || [];
+  if (!aiResults.length) {
+    sheet(`<h2>Sin resultados</h2><p class="hint">No he encontrado canciones nuevas para eso. Prueba a pedirlo de otra forma.</p>
+      <button class="btn secondary" data-action="close-sheet">Cerrar</button>`);
+    return;
+  }
+  sheet(`<h2>${mode === "suggest" ? "✨ Te pueden gustar" : "🎯 " + esc(request)}</h2>
+    <p class="hint">Marca las que quieras y las convierto a mp3.</p>
+    <ul class="list" id="ai-list">${aiResults.map((x, i) => `<li class="row">
+      <label style="display:flex;gap:12px;align-items:center;width:100%">
+        <input type="checkbox" value="${i}" checked style="width:24px;height:24px;flex:none">
+        <div class="text"><div class="t">${esc(x.artist)} - ${esc(x.title)}${x.year ? ` <span class="hint">(${x.year})</span>` : ""}</div>
+        <div class="s" style="white-space:normal">${esc(x.why)}</div></div></label></li>`).join("")}</ul>
+    <label class="field">Añadir a la lista<select id="ai-target">${playlistOptions(S.settings.targetPlaylist)}</select></label>
+    <button class="btn" data-action="ai-go">Convertir seleccionadas</button>
+    <button class="btn secondary" data-action="ai-again" data-mode="${mode}" data-req="${esc(request)}">Otras sugerencias</button>`);
+}
+
+function paramsSheet() {
+  if (!serverBase()) return toast("Primero conecta tu PC en Ajustes");
+  sheet(`<h2>🎯 Parámetros</h2>
+    <p class="hint">Dime qué canciones buscas. Por ejemplo: <i>10 canciones pop de los 90 que fueron número 1 en Los 40</i>. Máximo 10.</p>
+    <div style="position:relative">
+      <textarea id="ai-req" style="min-height:100px;padding-right:56px" placeholder="Pulsa 🎤 o escribe aquí…"></textarea>
+      <button class="icon-btn mic" data-action="mic" data-target="ai-req" aria-label="Dictar" style="position:absolute;right:4px;top:4px">🎤</button>
+    </div>
+    <button class="btn" data-action="ai-params-go">Buscar canciones</button>`);
 }
 
 let polling = false;
@@ -1133,6 +1185,27 @@ document.addEventListener("click", async (e) => {
     }
     case "q-jump": P.index = Number(el.dataset.i); closeSheet(); loadCurrent(true); break;
     case "yt-go": startYoutube(); break;
+    case "ai-suggest": askAI("suggest"); break;
+    case "ai-params": paramsSheet(); break;
+    case "ai-params-go": {
+      const req = ($("#ai-req").value || "").trim();
+      if (!req) { toast("Dime qué canciones quieres"); return; }
+      askAI("params", req); break;
+    }
+    case "ai-again": askAI(el.dataset.mode, el.dataset.req || ""); break;
+    case "ai-go": {
+      const picked = [...document.querySelectorAll("#ai-list input:checked")].map((c) => aiResults[Number(c.value)]);
+      if (!picked.length) { toast("Marca al menos una"); return; }
+      const sel = $("#ai-target");
+      const target = await resolveTarget(sel);
+      if (target === null) return;
+      closeSheet();
+      if (S.tab !== "add") go("add");
+      const opt = $("#yt-target"); if (opt) opt.value = target;
+      await startYoutube(picked.map((x) => `${x.artist} - ${x.title}`));
+      toast(`Convirtiendo ${picked.length} canciones…`);
+      break;
+    }
     case "mic": dictate(el.dataset.target, el); break;
     case "clear-jobs": S.jobs = S.jobs.filter((j) => !["listo", "error"].includes(j.status)); refreshJobs(); break;
     case "save-server": {

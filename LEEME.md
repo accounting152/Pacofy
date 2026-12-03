@@ -64,6 +64,22 @@ Elige la lista, pulsa **Buscar y convertir**, y en un rato aparecen en tu biblio
 Cada mp3 lleva dentro título, artista, álbum, carátula cuadrada y la letra (normal y sincronizada) si existe, así que también se ven bien si los pasas a un USB para el coche.
 Los mp3 se hacen a 160 kbps (unos 3–4 MB por canción) y el PC los borra al día siguiente.
 
+### Sugerencias y Parámetros (con IA)
+En **Añadir › Desde YouTube** hay dos botones:
+- **✨ Sugerencias**: mira tu música y te propone 10 canciones nuevas.
+- **🎯 Parámetros**: le pides algo (escrito o con 🎤), por ejemplo *"10 canciones pop de los 90 que fueron número 1 en Los 40"*.
+Marcas las que quieras y se convierten a mp3 solas.
+
+Usan la IA de Claude, que se paga por uso (céntimos por petición). Para activarlo, una sola vez:
+1. Entra en https://console.anthropic.com y crea una cuenta.
+2. En **Billing**, añade saldo (con 5 € hay para mucho tiempo).
+3. En **API Keys**, pulsa **Create Key** y copia la clave (empieza por `sk-ant-`).
+4. En el PC, doble clic en **server/poner_clave_claude.bat**, pega la clave y pulsa Enter.
+5. Cierra la ventana del servidor y abre **iniciar.bat** otra vez. Debe poner "Sugerencias con IA: OK".
+
+### Micrófono
+El botón 🎤 dicta el nombre de la canción. Si el iPhone no lo permite dentro de la app, toca el recuadro y usa el 🎤 del teclado.
+
 ### Si YouTube deja de funcionar
 Cierra la ventana del servidor y vuelve a abrir **iniciar.bat**: se actualiza solo.
 
