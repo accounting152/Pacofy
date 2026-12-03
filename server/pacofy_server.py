@@ -30,11 +30,6 @@ except ImportError:  # se avisa al arrancar
     yt_dlp = None
 
 try:
-    import anthropic
-except ImportError:
-    anthropic = None
-
-try:
     from mutagen.id3 import APIC, ID3, SYLT, TALB, TIT2, TPE1, TPE2, USLT, ID3NoHeaderError
 except ImportError:  # sin mutagen no se escriben letra ni carátula dentro del mp3
     ID3 = None
@@ -164,98 +159,6 @@ def write_tags(mp3, title, artist, album, jpg, lyrics):
             tags.add(SYLT(encoding=3, lang="spa", format=2, type=1, desc="", text=sylt))
     tags.save(str(mp3), v2_version=3)
 
-
-
-# ---------- Sugerencias con IA (Claude) ----------
-AI_MODEL = os.environ.get("PACOFY_MODEL", "claude-opus-5-5")
-KEY_FILE = BASE / "clave_claude.txt"
-
-AI_SCHEMA = {
-    "type": "object",
-    "properties": {
-        "songs": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "properties": {
-                    "artist": {"type": "string"},
-                    "title": {"type": "string"},
-                    "year": {"type": "integer"},
-                    "why": {"type": "string"},
-                },
-                "required": ["artist", "title", "year", "why"],
-                "additionalProperties": False,
-            },
-        },
-    },
-    "required": ["songs"],
-    "additionalProperties": False,
-}
-
-AI_SYSTEM = (
-    "Eres el asistente musical de Pacofy, el reproductor personal de Francisco (España). "
-    "Devuelves canciones reales y conocidas, con el artista y el título exactos tal como aparecen en YouTube, "
-    "para poder buscarlas y descargarlas. Nunca inventes canciones. No repitas canciones que ya tiene. "
-    "Devuelve como mucho el número de canciones que se pida (máximo 10). "
-    "En 'why' explica en una frase corta, en español, por qué la eliges. "
-    "Si la petición habla de listas de éxitos (por ejemplo número 1 en Los 40 Principales), "
-    "elige solo canciones de las que estés seguro de que cumplen el criterio."
-)
-
-
-def ai_key():
-    if os.environ.get("ANTHROPIC_API_KEY"):
-        return os.environ["ANTHROPIC_API_KEY"].strip()
-    if KEY_FILE.exists():
-        return KEY_FILE.read_text(encoding="utf-8").strip()
-    return ""
-
-
-def ai_songs(mode, request_text, library):
-    if anthropic is None:
-        raise RuntimeError("Falta la librería de Claude en el PC. Cierra la ventana y abre iniciar.bat otra vez.")
-    key = ai_key()
-    if not key:
-        raise RuntimeError("Falta la clave de Claude en el PC (archivo clave_claude.txt). Mira el LEEME.")
-    lib = "\n".join(f"- {s.get('a') or '?'} - {s.get('t') or '?'}" + (f" ({s['g']})" if s.get("g") else "")
-                     for s in library[:400])
-    if mode == "suggest":
-        ask = ("Mira la música que tengo y sugiéreme 10 canciones que no tenga y que creas que me van a gustar. "
-               "Mezcla artistas que ya tengo con otros parecidos.")
-    else:
-        ask = f"Mi petición: {request_text.strip()[:500]}\nSi no digo cuántas, pon 10. Nunca más de 10."
-    content = f"Música que ya tengo en Pacofy:\n{lib or '(todavía nada)'}\n\n{ask}"
-    client = anthropic.Anthropic(api_key=key)
-    try:
-        resp = client.beta.messages.create(
-            model=AI_MODEL,
-            max_tokens=16000,
-            betas=["server-side-fallback-2026-07-01"],
-            fallbacks="default",
-            system=AI_SYSTEM,
-            output_config={"effort": "low", "format": {"type": "json_schema", "schema": AI_SCHEMA}},
-            messages=[{"role": "user", "content": content}],
-        )
-    except anthropic.AuthenticationError:
-        raise RuntimeError("La clave de Claude no es válida. Revisa clave_claude.txt.")
-    except anthropic.PermissionDeniedError:
-        raise RuntimeError("La clave de Claude no tiene permiso. Revisa tu cuenta en console.anthropic.com.")
-    except anthropic.RateLimitError:
-        raise RuntimeError("Demasiadas peticiones seguidas. Espera un minuto.")
-    except anthropic.BadRequestError as e:
-        if "credit" in str(e).lower() or "balance" in str(e).lower():
-            raise RuntimeError("No queda saldo en tu cuenta de Claude. Recárgala en console.anthropic.com.")
-        raise RuntimeError(f"Claude no ha aceptado la petición: {e.message}")
-    except anthropic.APIStatusError as e:
-        raise RuntimeError(f"Claude ha fallado ({e.status_code}). Prueba otra vez en un rato.")
-    except anthropic.APIConnectionError:
-        raise RuntimeError("El PC no puede conectar con Claude. ¿Tiene internet?")
-    if resp.stop_reason == "refusal":
-        raise RuntimeError("Claude no ha querido responder a esa petición. Prueba a decirlo de otra forma.")
-    text = next((b.text for b in resp.content if b.type == "text"), "")
-    songs = json.loads(text).get("songs", [])[:10]
-    have = {(str(s.get("a", "")).lower(), str(s.get("t", "")).lower()) for s in library}
-    return [s for s in songs if (s["artist"].lower(), s["title"].lower()) not in have]
 
 
 def new_job(kind, value, title_hint=None):
@@ -418,7 +321,7 @@ class Handler(SimpleHTTPRequestHandler):
         path = urlparse(self.path).path
         if path == "/api/status":
             return self.send_json({"ok": True, "ytdlp": yt_dlp is not None, "ffmpeg": ffmpeg_available(),
-                                   "version": yt_dlp.version.__version__ if yt_dlp else None, "mutagen": ID3 is not None, "ai": bool(anthropic and ai_key())})
+                                   "version": yt_dlp.version.__version__ if yt_dlp else None, "mutagen": ID3 is not None})
         m = re.fullmatch(r"/api/jobs/([0-9a-f]{12})", path)
         if m:
             job = JOBS.get(m.group(1))
@@ -439,8 +342,6 @@ class Handler(SimpleHTTPRequestHandler):
 
     def do_POST(self):
         path = urlparse(self.path).path
-        if path == "/api/ai":
-            return self.handle_ai()
         if path != "/api/jobs":
             return self.send_json({"error": "No existe"}, 404)
         try:
@@ -467,26 +368,6 @@ class Handler(SimpleHTTPRequestHandler):
                 jobs.append(new_job("search", text[:200]))
         return self.send_json({"jobs": jobs})
 
-    def handle_ai(self):
-        try:
-            length = int(self.headers.get("Content-Length", "0"))
-            if length > 500_000:
-                return self.send_json({"error": "Demasiado grande"}, 413)
-            payload = json.loads(self.rfile.read(length) or b"{}")
-            mode = payload.get("mode")
-            if mode not in ("suggest", "params"):
-                return self.send_json({"error": "Modo no válido"}, 400)
-            if mode == "params" and not str(payload.get("request", "")).strip():
-                return self.send_json({"error": "Dime qué canciones quieres"}, 400)
-            library = [x for x in (payload.get("library") or []) if isinstance(x, dict)]
-            songs = ai_songs(mode, str(payload.get("request", "")), library)
-            return self.send_json({"songs": songs})
-        except RuntimeError as e:
-            return self.send_json({"error": str(e)}, 502)
-        except Exception as e:  # noqa: BLE001
-            traceback.print_exc()
-            return self.send_json({"error": f"Error inesperado: {e}"}, 500)
-
 
 def main():
     print("=" * 52)
@@ -497,7 +378,6 @@ def main():
     else:
         print(f"  yt-dlp {yt_dlp.version.__version__}")
     print("  mutagen (letras y carátula en el mp3):", "OK" if ID3 else "NO (ejecuta iniciar.bat)")
-    print("  Sugerencias con IA:", "OK" if (anthropic and ai_key()) else "sin clave (mira LEEME)")
     print("  ffmpeg:", "OK" if ffmpeg_available() else "NO ENCONTRADO (instálalo, mira LEEME)")
     print(f"  App en:  http://localhost:{PORT}")
     print("  Deja esta ventana abierta mientras conviertes.")
