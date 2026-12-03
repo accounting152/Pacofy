@@ -75,6 +75,18 @@ const saveSong = (s) => (S.memBlobs.has(s.id) ? Promise.resolve() : db.put("song
 
 function songList() { return [...S.songs.values()]; }
 
+// Clave para detectar canciones repetidas: artista + título, sin tildes, mayúsculas ni adornos
+function songKey(artist, title) {
+  const t = norm(cleanYoutubeTitle(title || "")).replace(/\s*\((feat|ft)\.?[^)]*\)/g, "").replace(/[^a-z0-9ñ]+/g, " ").trim();
+  const a = norm(artist || "").replace(/[^a-z0-9ñ]+/g, " ").trim();
+  return t ? `${a}|${t}` : "";
+}
+function findDuplicate(artist, title, exceptId) {
+  const k = songKey(artist, title);
+  if (!k) return null;
+  return songList().find((s) => s.id !== exceptId && songKey(s.artist, s.title) === k) || null;
+}
+
 // ---------- Importar ----------
 const AUDIO_EXT = /\.(mp3|m4a|aac|wav|flac|ogg|opus|aiff?|caf|alac)$/i;
 const VIDEO_EXT = /\.(mp4|mov|m4v|webm|mkv|3gp)$/i;
@@ -97,6 +109,8 @@ async function importFiles(files, playlistId) {
       let tags = {};
       if (/\.mp3$/i.test(f.name) || f.type === "audio/mpeg") tags = await readId3(f).catch(() => ({}));
       const guess = guessFromFilename(f.name);
+      const dupe = findDuplicate(tags.artist || guess.artist, tags.title || guess.title);
+      if (dupe) { skipped++; continue; }
       const duration = await getDuration(f);
       const song = {
         id: uid(),
@@ -140,7 +154,7 @@ async function importFiles(files, playlistId) {
   }
   if (playlistId && newIds.length) await addToPlaylist(playlistId, newIds, true);
   let msg = `${added} añadida${added === 1 ? "" : "s"}`;
-  if (skipped) msg += `, ${skipped} ya estaba${skipped === 1 ? "" : "n"}`;
+  if (skipped) msg += `, ${skipped} ya la${skipped === 1 ? "" : "s"} tenías (no se repite${skipped === 1 ? "" : "n"})`;
   if (failed) msg += `, ${failed} no se pudo`;
   if (lastError) msg += `\n${lastError}`;
   toast(msg, lastError ? 9000 : 3500);
@@ -200,6 +214,7 @@ async function loadCurrent(autoplay) {
   updatePlayerUI();
   updateMediaSession();
   if ($("#player").classList.contains("show-lyrics")) showLyrics();
+  updateCar();
   if (!song.duration) audio.addEventListener("loadedmetadata", () => {
     if (isFinite(audio.duration)) { song.duration = Math.round(audio.duration); saveSong(song); }
   }, { once: true });
@@ -440,6 +455,64 @@ function syncLyrics(jump = false) {
   if (el && Date.now() - L.userScroll > 3000) box.scrollTo({ top: el.offsetTop - box.clientHeight / 2 + el.clientHeight / 2, behavior: jump ? "auto" : "smooth" });
 }
 
+// ---------- Modo coche ----------
+const CAR = { lines: [], songId: null, idx: -2, wake: null };
+function carOpen() { return !$("#car").classList.contains("hidden"); }
+
+async function openCar() {
+  $("#car").classList.remove("hidden");
+  $("#car").setAttribute("aria-hidden", "false");
+  CAR.songId = null;
+  updateCar(true);
+  try { CAR.wake = await navigator.wakeLock?.request("screen"); } catch { /* no disponible */ }
+}
+function closeCar() {
+  $("#car").classList.add("hidden");
+  $("#car").setAttribute("aria-hidden", "true");
+  try { CAR.wake?.release(); } catch { /* nada */ }
+  CAR.wake = null;
+}
+document.addEventListener("visibilitychange", async () => {
+  if (document.visibilityState === "visible" && carOpen() && !CAR.wake) {
+    try { CAR.wake = await navigator.wakeLock?.request("screen"); } catch { /* nada */ }
+  }
+});
+
+async function updateCar(force = false) {
+  if (!carOpen()) return;
+  const song = current();
+  $("#car-play").textContent = audio.paused ? "▶" : "⏸";
+  if (!song) { $("#car-title").textContent = "Elige una canción"; $("#car-artist").textContent = ""; return; }
+  const d = audio.duration || song.duration || 0;
+  $("#car-bar").style.width = d ? `${(audio.currentTime / d) * 100}%` : "0";
+  if (CAR.songId !== song.id || force) {
+    CAR.songId = song.id; CAR.idx = -2;
+    $("#car-title").textContent = song.title;
+    $("#car-artist").textContent = song.artist || "";
+    CAR.lines = parseLrc(song.lyrics?.synced);
+    if (!song.lyrics && navigator.onLine !== false) {
+      $("#car-line").innerHTML = `<span class="none">Buscando la letra…</span>`; $("#car-next").textContent = "";
+      try {
+        song.lyrics = { ...(await fetchLyrics(song)), checkedAt: Date.now() };
+        await saveSong(song);
+        if (current()?.id === song.id) { CAR.lines = parseLrc(song.lyrics.synced); }
+      } catch { /* sin conexión */ }
+    }
+    if (!CAR.lines.length) {
+      $("#car-line").innerHTML = `<span class="none">${song.lyrics?.plain ? "Letra sin sincronizar" : "Sin letra"}</span>`;
+      $("#car-next").textContent = "";
+    }
+  }
+  if (!CAR.lines.length) return;
+  const t = audio.currentTime + 0.25;
+  let i = -1;
+  for (let k = 0; k < CAR.lines.length; k++) { if (CAR.lines[k].t <= t) i = k; else break; }
+  if (i === CAR.idx) return;
+  CAR.idx = i;
+  $("#car-line").textContent = i >= 0 ? (CAR.lines[i].text || "♪") : "♪";
+  $("#car-next").textContent = CAR.lines[i + 1]?.text || "";
+}
+
 function toggleLyrics() {
   const pl = $("#player");
   const on = !pl.classList.contains("show-lyrics");
@@ -460,11 +533,12 @@ function filterSongs(list, q) {
 }
 
 function songRow(s, opts = {}) {
-  const sub = [s.isVideo ? "🎬" : "", s.favorite ? "♥" : "", s.artist || "Artista desconocido", s.duration ? fmt(s.duration) : ""].filter(Boolean).join(" · ");
+  const sub = [s.isVideo ? "🎬" : "", opts.plays && s.plays ? `${s.plays} ${s.plays === 1 ? "vez" : "veces"}` : "", s.artist || "Artista desconocido", s.duration ? fmt(s.duration) : ""].filter(Boolean).join(" · ");
   return `<li class="row${current()?.id === s.id ? " playing" : ""}" data-id="${s.id}" data-action="play" data-ctx="${opts.ctx || ""}" data-i="${opts.i ?? ""}">
     ${opts.handle ? `<button class="handle" data-action="move-up" data-i="${opts.i}" aria-label="Subir">↑</button>` : ""}
     <div class="cover small" data-cover="${s.id}"></div>
     <div class="text"><div class="t">${esc(s.title)}</div><div class="s">${esc(sub)}</div></div>
+    <button class="icon-btn heart${s.favorite ? " on" : ""}" data-action="fav" data-id="${s.id}" aria-label="Favorita">${s.favorite ? "♥" : "♡"}</button>
     <button class="icon-btn more" data-action="song-menu" data-id="${s.id}" data-pl="${opts.pl || ""}" data-i="${opts.i ?? ""}" aria-label="Opciones">⋯</button>
   </li>`;
 }
@@ -541,8 +615,12 @@ function renderPlaylists() {
   return `<button class="btn" data-action="new-playlist">＋ Nueva lista</button>
     <div class="section-title">Tus listas</div>
     <div class="grid">
-      <button class="tile" data-action="open-favs"><div class="cover" style="background:linear-gradient(135deg,#450af5,#c4efd9)"></div>
-        <div class="t">Favoritas ♥</div><div class="s">${favCount} canciones</div></button>
+      <button class="tile" data-action="open-favs"><div class="cover auto" style="background:linear-gradient(135deg,#450af5,#c4efd9)">♥</div>
+        <div class="t">Favoritas</div><div class="s">${favCount} canciones</div></button>
+      <button class="tile" data-action="open-smart" data-kind="top"><div class="cover auto" style="background:linear-gradient(135deg,#e13300,#f9a03f)">🔥</div>
+        <div class="t">Más escuchadas</div><div class="s">Automática</div></button>
+      <button class="tile" data-action="open-smart" data-kind="recent"><div class="cover auto" style="background:linear-gradient(135deg,#0d72ea,#7ad7f0)">🆕</div>
+        <div class="t">Añadidas recientemente</div><div class="s">Automática</div></button>
       ${tiles}
     </div>
     ${S.playlists.length ? "" : `<p class="hint" style="margin-top:16px">Crea una lista y añade canciones desde el botón ⋯ de cada canción.</p>`}`;
@@ -562,6 +640,19 @@ function renderPlaylist(id) {
     </div>
     <ul class="list">${items.map((s, i) => songRow(s, { ctx: "pl", i, pl: p.id, handle: S.reorder })).join("") ||
       `<div class="empty">Lista vacía. Pulsa «Añadir canciones».</div>`}</ul>`;
+}
+
+function renderSmart(kind) {
+  let items;
+  if (kind === "top") items = songList().filter((s) => s.plays > 0).sort((a, b) => b.plays - a.plays || (b.lastPlayed || 0) - (a.lastPlayed || 0)).slice(0, 50);
+  else items = songList().sort((a, b) => b.addedAt - a.addedAt).slice(0, 50);
+  ctxLists.smart = items.map((s) => s.id);
+  return `<p class="hint">${kind === "top" ? "Tus 50 canciones más escuchadas. Se actualiza sola." : "Las 50 últimas canciones que has añadido."}</p>
+    <div style="display:flex;gap:8px;margin-bottom:6px">
+      <button class="pill" data-action="play-ctx" data-ctx="smart">▶ Reproducir</button>
+      <button class="pill" data-action="shuffle-ctx" data-ctx="smart">⇄ Aleatorio</button></div>
+    <ul class="list">${items.map((s, i) => songRow(s, { ctx: "smart", i, plays: kind === "top" })).join("") ||
+      `<div class="empty">${kind === "top" ? "Escucha algunas canciones y aparecerán aquí." : "Todavía no hay canciones."}</div>`}</ul>`;
 }
 
 function renderFavs() {
@@ -612,13 +703,13 @@ function renderAdd() {
 function renderJobs() {
   if (!S.jobs.length) return "";
   return `<div class="section-title" style="font-size:15px">Conversiones</div>` + S.jobs.map((j) => {
-    const label = { en_cola: "En cola", descargando: "Descargando…", convirtiendo: "Convirtiendo a mp3…", guardando: "Guardando en el iPhone…", listo: "✓ Añadida", error: "Error: " + (j.error || "") }[j.status] || j.status;
+    const label = { en_cola: "En cola", descargando: "Descargando…", convirtiendo: "Convirtiendo a mp3…", guardando: "Guardando en el iPhone…", listo: "✓ Añadida", repetida: "Ya la tenías: no la he repetido", error: "Error: " + (j.error || "") }[j.status] || j.status;
     return `<div class="job${j.status === "error" ? " error" : ""}"><div class="text">
-      <div class="t">${esc(j.status === "listo" ? `${j.artist ? j.artist + " - " : ""}${j.title}` : j.input)}</div>
+      <div class="t">${esc(["listo", "repetida"].includes(j.status) ? `${j.artist ? j.artist + " - " : ""}${j.title}` : j.input)}</div>
       <div class="s">${esc(label)}</div>
-      ${j.status !== "listo" && j.status !== "error" ? `<div class="bar"><div style="width:${j.progress || 3}%"></div></div>` : ""}
+      ${!["listo", "error", "repetida"].includes(j.status) ? `<div class="bar"><div style="width:${j.progress || 3}%"></div></div>` : ""}
       </div></div>`;
-  }).join("") + (S.jobs.some((j) => j.status === "listo" || j.status === "error") ? `<button class="pill" style="margin-top:8px" data-action="clear-jobs">Limpiar terminadas</button>` : "");
+  }).join("") + (S.jobs.some((j) => ["listo", "error", "repetida"].includes(j.status)) ? `<button class="pill" style="margin-top:8px" data-action="clear-jobs">Limpiar terminadas</button>` : "");
 }
 
 function renderSettings() {
@@ -636,15 +727,23 @@ function renderSettings() {
     <p class="hint">Las canciones se guardan dentro de Pacofy, en el iPhone. Funcionan sin internet.</p>
   </div>
   <div class="card">
-    <h3>Copia de las listas</h3>
-    <p>Guarda tus listas y la clasificación (no el audio) en un archivo, por si acaso.</p>
-    <button class="btn secondary" data-action="export">Exportar listas</button>
-    <button class="btn secondary" data-action="import-backup">Restaurar desde archivo</button>
+    <h3>💾 Copia de seguridad en el PC</h3>
+    <p>Guarda en tu PC todas las canciones, carátulas, letras y listas. Si borras la app o cambias de iPhone, las recuperas con «Restaurar».</p>
+    <p class="hint" id="backup-info">${S.settings.lastBackup ? `Última copia: ${new Date(S.settings.lastBackup).toLocaleString("es-ES", { dateStyle: "medium", timeStyle: "short" })}` : "Todavía no has hecho ninguna copia."}</p>
+    <button class="btn" data-action="backup" ${S.settings.serverUrl ? "" : "disabled"}>Guardar copia en el PC</button>
+    <button class="btn secondary" data-action="restore" ${S.settings.serverUrl ? "" : "disabled"}>Restaurar desde el PC</button>
+    <p class="hint" style="margin-top:10px">Solo se envían las canciones nuevas, así que las siguientes copias son rápidas. Deja Pacofy abierta mientras se hace.</p>
+  </div>
+  <div class="card">
+    <h3>🔊 Igualar el volumen</h3>
+    <p>Hace que todas las canciones suenen igual de fuerte. Se hace en tu PC. Las de YouTube ya vienen igualadas, y los vídeos se quedan solo en audio (ocupan menos).</p>
+    <p class="hint" id="norm-info">${(() => { const n = songList().filter((x) => !x.normalized).length; return n ? `${n} canciones sin igualar.` : "Todas las canciones están igualadas ✓"; })()}</p>
+    <button class="btn secondary" data-action="normalize" ${S.settings.serverUrl ? "" : "disabled"}>Igualar volumen ahora</button>
   </div>
   <div class="card">
     <button class="btn danger" data-action="wipe">Borrar todo</button>
   </div>
-  <p class="hint" style="text-align:center">Pacofy 1.4</p>`;
+  <p class="hint" style="text-align:center">Pacofy 1.5</p>`;
 }
 
 async function fillStorage() {
@@ -670,7 +769,8 @@ function render() {
     const p = S.playlists.find((x) => x.id === top.id);
     title = p?.name || "Lista"; html = renderPlaylist(top.id); action = true;
   }
-  else if (top?.type === "favs") { title = "Favoritas"; html = renderFavs(); }
+  else if (top?.type === "favs") { title = "Favoritas ♥"; html = renderFavs(); }
+  else if (top?.type === "smart") { title = top.kind === "top" ? "Más escuchadas" : "Añadidas recientemente"; html = renderSmart(top.kind); }
   else if (S.tab === "library") { title = "Biblioteca"; html = renderLibrary(); }
   else if (S.tab === "playlists") { title = "Listas"; html = renderPlaylists(); }
   else if (S.tab === "add") { title = "Añadir"; html = renderAdd(); }
@@ -825,9 +925,26 @@ async function resolveTarget(selectEl) {
 // ---------- YouTube (vía PC) ----------
 function serverBase() { return (S.settings.serverUrl || "").replace(/\/+$/, ""); }
 
-async function startYoutube(fromLines) {
-  const lines = fromLines || ($("#yt-input").value || "").split(/\n+/).map((l) => l.trim()).filter(Boolean);
+async function startYoutube(fromLines, force = false) {
+  let lines = fromLines || ($("#yt-input").value || "").split(/\n+/).map((l) => l.trim()).filter(Boolean);
   if (!lines.length) return toast("Escribe al menos un enlace o una canción");
+  if (!force) {
+    const dups = lines.map((l) => {
+      const m = l.match(/^(.+?)\s+[-–—]\s+(.+)$/);
+      return m && !/^https?:/i.test(l) ? { line: l, song: findDuplicate(m[1], m[2]) } : null;
+    }).filter((x) => x && x.song);
+    if (dups.length) {
+      S.pendingLines = lines;
+      sheet(`<h2>Ya tienes ${dups.length === 1 ? "esta canción" : "estas canciones"}</h2>
+        <ul class="list">${dups.map((d) => `<li class="row"><div class="text"><div class="t">${esc(d.song.title)}</div>
+          <div class="s">${esc(d.song.artist)}</div></div></li>`).join("")}</ul>
+        ${lines.length > dups.length ? `<button class="btn" data-action="yt-skip-dups">Convertir solo las nuevas (${lines.length - dups.length})</button>` : ""}
+        <button class="btn secondary" data-action="yt-force">Convertir todas igualmente</button>
+        <button class="btn secondary" data-action="close-sheet">Cancelar</button>`);
+      S.pendingDups = new Set(dups.map((d) => d.line));
+      return;
+    }
+  }
   const target = await resolveTarget($("#yt-target"));
   if (target === null) return;
   let res;
@@ -841,7 +958,7 @@ async function startYoutube(fromLines) {
     return toast("No puedo conectar con el PC. ¿Está encendido y Pacofy abierto?", 4000);
   }
   for (const j of res.jobs) {
-    S.jobs.unshift({ ...j, target, input: j.input });
+    S.jobs.unshift({ ...j, target, input: j.input, force });
   }
   if (!fromLines) $("#yt-input").value = "";
   render();
@@ -873,6 +990,13 @@ async function pollJobs() {
 }
 
 async function saveJob(j) {
+  const dupe = !j.force && findDuplicate(j.artist, cleanYoutubeTitle(j.title || ""));
+  if (dupe) {
+    if (j.target) await addToPlaylist(j.target, [dupe.id], true);
+    j.status = "repetida";
+    j.title = dupe.title; j.artist = dupe.artist;
+    return;
+  }
   j.status = "guardando";
   refreshJobs();
   try {
@@ -887,7 +1011,7 @@ async function saveJob(j) {
     const song = {
       id: uid(), title: cleanYoutubeTitle(j.title || j.input), artist: j.artist || "", album: j.album || "", genre: "",
       favorite: false, duration: j.duration || 0, size: blob.size, fileName: `${j.artist} - ${j.title}.mp3`,
-      mime: "audio/mpeg", isVideo: false, source: "youtube", sourceUrl: j.source_url || "", hasCover: !!cover,
+      mime: "audio/mpeg", isVideo: false, source: "youtube", normalized: true, sourceUrl: j.source_url || "", hasCover: !!cover,
       lyrics: (j.lyrics_synced || j.lyrics_plain) ? { synced: j.lyrics_synced || "", plain: j.lyrics_plain || "", source: "LRCLIB" } : null,
       addedAt: Date.now(), plays: 0,
     };
@@ -958,6 +1082,130 @@ function dictate(targetId, btn) {
   try { rec.start(); } catch { recognizing = null; btn.classList.remove("listening"); target.focus(); }
 }
 
+// ---------- Copia de seguridad en el PC ----------
+let busy = false;
+function setInfo(id, text) { const el = $("#" + id); if (el) el.textContent = text; }
+
+async function backupNow() {
+  if (busy) return toast("Ya hay una copia en marcha");
+  busy = true;
+  try {
+    const base = serverBase();
+    const st = await (await fetch(base + "/api/backup", { cache: "no-store" })).json();
+    const haveAudio = new Set(st.audio), haveCovers = new Set(st.covers);
+    const songs = songList().filter((x) => !S.memBlobs.has(x.id));
+    const todo = songs.filter((x) => !haveAudio.has(x.id) || (x.hasCover && !haveCovers.has(x.id)) || x.backupDirty);
+    let n = 0;
+    for (const x of todo) {
+      n++;
+      setInfo("backup-info", `Enviando ${n} de ${todo.length}: ${x.title}…`);
+      if (!haveAudio.has(x.id) || x.backupDirty) {
+        const blob = await db.getBlob("audio", x.id);
+        if (blob) {
+          const r = await fetch(`${base}/api/backup/audio/${x.id}`, { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: blob });
+          if (!r.ok) throw new Error("audio");
+          if (x.backupDirty) { delete x.backupDirty; await saveSong(x); }
+        }
+      }
+      if (x.hasCover && !haveCovers.has(x.id)) {
+        const c = await db.getBlob("covers", x.id);
+        if (c) await fetch(`${base}/api/backup/covers/${x.id}`, { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: c });
+      }
+    }
+    const meta = { app: "pacofy", version: 2, date: new Date().toISOString(), songs, playlists: S.playlists };
+    const r = await fetch(base + "/api/backup/meta", { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: JSON.stringify(meta) });
+    if (!r.ok) throw new Error("meta");
+    S.settings.lastBackup = Date.now(); await saveSettings();
+    setInfo("backup-info", `Copia hecha ✓ (${songs.length} canciones, ${S.playlists.length} listas). Carpeta del PC: ${st.folder}`);
+    toast("Copia de seguridad guardada en el PC ✓", 4000);
+  } catch (e) {
+    console.error(e);
+    setInfo("backup-info", "La copia no se ha terminado. Comprueba que el PC está encendido con Pacofy abierto y vuelve a pulsar: seguirá donde lo dejó.");
+    toast("No se pudo terminar la copia", 4000);
+  } finally {
+    busy = false;
+  }
+}
+
+async function restoreNow() {
+  if (busy) return toast("Ya hay una copia en marcha");
+  busy = true;
+  try {
+    const base = serverBase();
+    const st = await (await fetch(base + "/api/backup", { cache: "no-store" })).json();
+    if (!st.meta) { setInfo("backup-info", "No hay ninguna copia en el PC todavía."); return; }
+    const haveAudio = new Set(st.audio), haveCovers = new Set(st.covers);
+    const missing = st.meta.songs.filter((x) => !S.songs.has(x.id) && haveAudio.has(x.id));
+    let n = 0;
+    for (const x of missing) {
+      n++;
+      setInfo("backup-info", `Recuperando ${n} de ${missing.length}: ${x.title}…`);
+      const r = await fetch(`${base}/api/backup/audio/${x.id}`);
+      if (!r.ok) continue;
+      const blob = new Blob([await r.arrayBuffer()], { type: x.mime || "audio/mpeg" });
+      let cover = null;
+      if (x.hasCover && haveCovers.has(x.id)) {
+        const c = await fetch(`${base}/api/backup/covers/${x.id}`);
+        if (c.ok) cover = new Blob([await c.arrayBuffer()], { type: "image/jpeg" });
+      }
+      const song = { ...x, hasCover: !!cover };
+      await db.addSong(song, blob, cover);
+      S.songs.set(song.id, song);
+      if (cover) loadCover(song.id);
+    }
+    for (const p of st.meta.playlists || []) {
+      let mine = S.playlists.find((x) => x.id === p.id);
+      if (!mine) { mine = { ...p, songIds: [] }; S.playlists.push(mine); }
+      for (const sid of p.songIds) if (S.songs.has(sid) && !mine.songIds.includes(sid)) mine.songIds.push(sid);
+      await savePlaylist(mine);
+    }
+    if (!S.settings.lastBackup) { S.settings.lastBackup = Date.parse(st.meta.date) || Date.now(); await saveSettings(); }
+    render();
+    setInfo("backup-info", `Restaurado ✓ ${missing.length} canciones recuperadas, ${(st.meta.playlists || []).length} listas.`);
+    toast("Restaurado ✓", 3000);
+  } catch (e) {
+    console.error(e);
+    setInfo("backup-info", "No se pudo terminar. Comprueba que el PC está encendido con Pacofy abierto y vuelve a pulsar: seguirá donde lo dejó.");
+  } finally {
+    busy = false;
+  }
+}
+
+// ---------- Igualar volumen (en el PC) ----------
+async function normalizeAll() {
+  if (busy) return toast("Espera a que termine lo que está en marcha");
+  busy = true;
+  const list = songList().filter((x) => !x.normalized && !S.memBlobs.has(x.id));
+  let n = 0, fail = 0, msg = "";
+  try {
+    for (const x of list) {
+      n++;
+      setInfo("norm-info", `Igualando ${n} de ${list.length}: ${x.title}…`);
+      try {
+        const blob = await db.getBlob("audio", x.id);
+        if (!blob) continue;
+        const r = await fetch(serverBase() + "/api/normalize", { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: blob });
+        if (!r.ok) { fail++; continue; }
+        const out = new Blob([await r.arrayBuffer()], { type: "audio/mpeg" });
+        if (out.size < 1000) { fail++; continue; }
+        await db.putAudio(x.id, out);
+        Object.assign(x, { normalized: true, size: out.size, mime: "audio/mpeg", isVideo: false, backupDirty: true });
+        await saveSong(x); // backupDirty: la próxima copia enviará la versión igualada
+      } catch (e) {
+        if (e instanceof TypeError) throw e; // sin conexión con el PC
+        fail++;
+      }
+    }
+    msg = fail ? `Hecho, pero ${fail} no se pudieron igualar.` : "Todas las canciones están igualadas ✓";
+  } catch {
+    msg = "Se ha cortado la conexión con el PC. Vuelve a pulsar y seguirá donde lo dejó.";
+  } finally {
+    busy = false;
+    render();
+    setInfo("norm-info", msg);
+  }
+}
+
 // ---------- Copias ----------
 async function exportBackup() {
   const data = {
@@ -1026,6 +1274,14 @@ document.addEventListener("click", async (e) => {
     case "open-group": push({ type: "group", key: el.dataset.key, name: el.dataset.name }); break;
     case "open-playlist": push({ type: "playlist", id }); break;
     case "open-favs": push({ type: "favs" }); break;
+    case "open-smart": push({ type: "smart", kind: el.dataset.kind }); break;
+    case "fav": {
+      const s = S.songs.get(id); s.favorite = !s.favorite; await saveSong(s);
+      el.textContent = s.favorite ? "♥" : "♡"; el.classList.toggle("on", s.favorite);
+      updatePlayerUI(); toast(s.favorite ? "Añadida a Favoritas ♥" : "Quitada de Favoritas", 1500);
+      if (S.stack[S.stack.length - 1]?.type === "favs") render();
+      break;
+    }
     case "group-to-list": pickPlaylistSheet(ctxLists.group); break;
     case "import": {
       const sel = $("#import-target");
@@ -1133,8 +1389,10 @@ document.addEventListener("click", async (e) => {
     }
     case "q-jump": P.index = Number(el.dataset.i); closeSheet(); loadCurrent(true); break;
     case "yt-go": startYoutube(); break;
+    case "yt-skip-dups": closeSheet(); startYoutube(S.pendingLines.filter((l) => !S.pendingDups.has(l)), true); $("#yt-input") && ($("#yt-input").value = ""); break;
+    case "yt-force": closeSheet(); startYoutube(S.pendingLines, true); $("#yt-input") && ($("#yt-input").value = ""); break;
     case "mic": dictate(el.dataset.target, el); break;
-    case "clear-jobs": S.jobs = S.jobs.filter((j) => !["listo", "error"].includes(j.status)); refreshJobs(); break;
+    case "clear-jobs": S.jobs = S.jobs.filter((j) => !["listo", "error", "repetida"].includes(j.status)); refreshJobs(); break;
     case "save-server": {
       let v = $("#server-url").value.trim();
       if (v && !/^https?:\/\//i.test(v)) v = "https://" + v;
@@ -1143,6 +1401,9 @@ document.addEventListener("click", async (e) => {
       testServer(); break;
     }
     case "export": exportBackup(); break;
+    case "backup": backupNow(); break;
+    case "restore": restoreNow(); break;
+    case "normalize": normalizeAll(); break;
     case "import-backup": $("#backup-input").click(); break;
     case "wipe": {
       if (!(await confirmSheet("¿Borrar TODAS las canciones y listas del iPhone?", "Sí, borrar todo"))) return;
@@ -1222,9 +1483,14 @@ const seek = $("#seek");
 seek.addEventListener("input", () => { seeking = true; const d = audio.duration || 0; $("#t-cur").textContent = fmt((seek.value / 1000) * d); });
 seek.addEventListener("change", () => { const d = audio.duration || 0; if (d) audio.currentTime = (seek.value / 1000) * d; seeking = false; });
 
-audio.addEventListener("timeupdate", () => { updateProgress(); syncLyrics(); });
-audio.addEventListener("play", updatePlayerUI);
-audio.addEventListener("pause", updatePlayerUI);
+audio.addEventListener("timeupdate", () => { updateProgress(); syncLyrics(); updateCar(); });
+$("#player-car").addEventListener("click", openCar);
+$("#car-close").addEventListener("click", closeCar);
+$("#car-play").addEventListener("click", () => { togglePlay(); });
+$("#car-prev").addEventListener("click", prev);
+$("#car-next-btn").addEventListener("click", () => next());
+audio.addEventListener("play", () => { updatePlayerUI(); updateCar(); });
+audio.addEventListener("pause", () => { updatePlayerUI(); updateCar(); });
 audio.addEventListener("ended", () => next(true));
 audio.addEventListener("error", () => {
   if (!audio.getAttribute("src")) return;

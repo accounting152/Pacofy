@@ -68,6 +68,11 @@ export const db = {
     });
   },
 
+  putAudio: async (id, blob) => {
+    const v = await toStored(blob);
+    return tx(["audio"], "readwrite", (t) => { t.objectStore("audio").put(v, id); });
+  },
+
   getBlob: async (store, key) => {
     const v = await wrap((await open()).transaction(store).objectStore(store).get(key));
     if (!v) return null;

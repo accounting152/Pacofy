@@ -69,7 +69,26 @@
       <button class="pill" id="player-edit">Editar</button>
       <button class="pill" id="player-addlist">Añadir a lista</button>
       <button class="pill" id="player-lyrics">Letra</button>
+      <button class="pill" id="player-car">🚗 Coche</button>
       <button class="pill" id="player-queue">Cola</button>
+    </div>
+  </section>
+
+  <!-- Modo coche -->
+  <section id="car" class="car hidden" aria-hidden="true">
+    <div class="car-top">
+      <button class="car-close" id="car-close" aria-label="Salir del modo coche">✕</button>
+      <div class="car-meta"><div class="t" id="car-title"></div><div class="s" id="car-artist"></div></div>
+    </div>
+    <div class="car-lyrics" id="car-lyrics">
+      <div class="now" id="car-line"></div>
+      <div class="next" id="car-next"></div>
+    </div>
+    <div class="car-bar"><div id="car-bar"></div></div>
+    <div class="car-controls">
+      <button id="car-prev" aria-label="Anterior">⏮</button>
+      <button id="car-play" class="play" aria-label="Reproducir">▶</button>
+      <button id="car-next-btn" aria-label="Siguiente">⏭</button>
     </div>
   </section>
 

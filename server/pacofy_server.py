@@ -41,6 +41,12 @@ DATA_DIR.mkdir(exist_ok=True)
 PORT = int(os.environ.get("PACOFY_PORT", "8765"))
 MP3_QUALITY = os.environ.get("PACOFY_KBPS", "160")  # 160 kbps: buena calidad y poco peso
 KEEP_SECONDS = 24 * 3600  # los mp3 se borran del PC al día siguiente
+BACKUP_DIR = Path(os.environ.get("PACOFY_COPIA", str(BASE / "copia")))
+(BACKUP_DIR / "audio").mkdir(parents=True, exist_ok=True)
+(BACKUP_DIR / "covers").mkdir(parents=True, exist_ok=True)
+SONG_ID = r"[A-Za-z0-9-]{1,64}"
+NORM_SEM = threading.Semaphore(2)
+LOUDNORM = "loudnorm=I=-14:TP=-1.5:LRA=11"  # mismo volumen para todas las canciones
 
 mimetypes.add_type("application/manifest+json", ".webmanifest")
 mimetypes.add_type("text/javascript", ".js")
@@ -161,6 +167,13 @@ def write_tags(mp3, title, artist, album, jpg, lyrics):
 
 
 
+def normalize_file(src, dst):
+    """Iguala el volumen (y deja solo el audio, en mp3). Devuelve True si ha ido bien."""
+    cmd = ["ffmpeg", "-loglevel", "error", "-y", "-i", str(src), "-vn", "-map", "0:a:0",
+           "-af", LOUDNORM, "-ar", "44100", "-c:a", "libmp3lame", "-b:a", f"{MP3_QUALITY}k", str(dst)]
+    return subprocess.run(cmd, check=False).returncode == 0 and Path(dst).exists()
+
+
 def new_job(kind, value, title_hint=None):
     job_id = uuid.uuid4().hex[:12]
     job = {
@@ -247,6 +260,10 @@ def run_job(job_id):
             update(job_id, status="convirtiendo", progress=95)
             jpg = DATA_DIR / f"{job_id}.jpg"
             square_cover(jpg)
+            tmp = DATA_DIR / f"{job_id}_norm.mp3"
+            with NORM_SEM:
+                if normalize_file(mp3, tmp):
+                    tmp.replace(mp3)
             lyrics = fetch_lyrics(artist, title, int(info.get("duration") or 0))
             try:
                 write_tags(mp3, title, artist, info.get("album") or "", jpg, lyrics)
@@ -313,6 +330,34 @@ class Handler(SimpleHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def read_body_to(self, dest, limit=2_000_000_000):
+        length = int(self.headers.get("Content-Length", "0"))
+        if length <= 0 or length > limit:
+            return False
+        tmp = Path(str(dest) + ".part")
+        with open(tmp, "wb") as f:
+            left = length
+            while left > 0:
+                chunk = self.rfile.read(min(1 << 20, left))
+                if not chunk:
+                    break
+                f.write(chunk)
+                left -= len(chunk)
+        if left:
+            tmp.unlink(missing_ok=True)
+            return False
+        tmp.replace(dest)
+        return True
+
+    def send_file(self, f, ctype):
+        size = f.stat().st_size
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(size))
+        self.end_headers()
+        with open(f, "rb") as fh:
+            shutil.copyfileobj(fh, self.wfile, 1 << 20)
+
     def do_OPTIONS(self):
         self.send_response(HTTPStatus.NO_CONTENT)
         self.end_headers()
@@ -322,6 +367,21 @@ class Handler(SimpleHTTPRequestHandler):
         if path == "/api/status":
             return self.send_json({"ok": True, "ytdlp": yt_dlp is not None, "ffmpeg": ffmpeg_available(),
                                    "version": yt_dlp.version.__version__ if yt_dlp else None, "mutagen": ID3 is not None})
+        if path == "/api/backup":
+            meta_f = BACKUP_DIR / "pacofy.json"
+            meta = json.loads(meta_f.read_text(encoding="utf-8")) if meta_f.exists() else None
+            return self.send_json({
+                "meta": meta,
+                "audio": [f.name for f in (BACKUP_DIR / "audio").iterdir() if not f.name.endswith(".part")],
+                "covers": [f.name for f in (BACKUP_DIR / "covers").iterdir() if not f.name.endswith(".part")],
+                "folder": str(BACKUP_DIR),
+            })
+        m = re.fullmatch(rf"/api/backup/(audio|covers)/({SONG_ID})", path)
+        if m:
+            f = BACKUP_DIR / m.group(1) / m.group(2)
+            if not f.exists():
+                return self.send_json({"error": "No existe"}, 404)
+            return self.send_file(f, "application/octet-stream")
         m = re.fullmatch(r"/api/jobs/([0-9a-f]{12})", path)
         if m:
             job = JOBS.get(m.group(1))
@@ -342,6 +402,31 @@ class Handler(SimpleHTTPRequestHandler):
 
     def do_POST(self):
         path = urlparse(self.path).path
+        m = re.fullmatch(rf"/api/backup/(audio|covers)/({SONG_ID})", path)
+        if m:
+            ok = self.read_body_to(BACKUP_DIR / m.group(1) / m.group(2))
+            return self.send_json({"ok": ok}, 200 if ok else 400)
+        if path == "/api/backup/meta":
+            dest = BACKUP_DIR / "pacofy.json"
+            if not self.read_body_to(dest, 50_000_000):
+                return self.send_json({"error": "Copia vacía"}, 400)
+            stamp = time.strftime("%Y%m%d")
+            shutil.copy(dest, BACKUP_DIR / f"pacofy-{stamp}.json")  # una copia de las listas por día
+            return self.send_json({"ok": True})
+        if path == "/api/normalize":
+            src = DATA_DIR / f"norm_{uuid.uuid4().hex[:12]}.in"
+            dst = src.with_suffix(".mp3")
+            try:
+                if not self.read_body_to(src, 1_000_000_000):
+                    return self.send_json({"error": "Archivo vacío"}, 400)
+                with NORM_SEM:
+                    ok = normalize_file(src, dst)
+                if not ok:
+                    return self.send_json({"error": "No se pudo igualar el volumen"}, 500)
+                return self.send_file(dst, "audio/mpeg")
+            finally:
+                src.unlink(missing_ok=True)
+                dst.unlink(missing_ok=True)
         if path != "/api/jobs":
             return self.send_json({"error": "No existe"}, 404)
         try:
@@ -380,6 +465,7 @@ def main():
     print("  mutagen (letras y carátula en el mp3):", "OK" if ID3 else "NO (ejecuta iniciar.bat)")
     print("  ffmpeg:", "OK" if ffmpeg_available() else "NO ENCONTRADO (instálalo, mira LEEME)")
     print(f"  App en:  http://localhost:{PORT}")
+    print(f"  Copias de seguridad en: {BACKUP_DIR}")
     print("  Deja esta ventana abierta mientras conviertes.")
     print("=" * 52)
     threading.Thread(target=cleanup_loop, daemon=True).start()

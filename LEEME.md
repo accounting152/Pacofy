@@ -64,6 +64,21 @@ Elige la lista, pulsa **Buscar y convertir**, y en un rato aparecen en tu biblio
 Cada mp3 lleva dentro título, artista, álbum, carátula cuadrada y la letra (normal y sincronizada) si existe, así que también se ven bien si los pasas a un USB para el coche.
 Los mp3 se hacen a 160 kbps (unos 3–4 MB por canción) y el PC los borra al día siguiente.
 
+### Copia de seguridad
+En **Ajustes › Copia de seguridad en el PC** pulsa **Guardar copia en el PC**. Se guardan canciones, carátulas, letras y listas en la carpeta **server/copia** del PC (solo se envían las nuevas).
+Si borras la app o cambias de iPhone: instala Pacofy, pon la dirección del PC en Ajustes y pulsa **Restaurar desde el PC**.
+**No borres la carpeta server/copia.** Al actualizar Pacofy en el PC, extrae el ZIP encima: la copia se mantiene.
+
+### Igualar el volumen
+Las canciones de YouTube ya vienen igualadas. Para las que importaste: **Ajustes › Igualar volumen ahora** (lo hace el PC).
+
+### Modo coche
+En el reproductor, botón **🚗 Coche**: botones grandes y la letra en grande. La pantalla no se apaga mientras esté abierto.
+
+### Listas automáticas y repetidas
+En **Listas** tienes **Favoritas** (toca ♡ en cualquier canción), **Más escuchadas** y **Añadidas recientemente**. Se actualizan solas.
+Si importas o conviertes una canción que ya tienes, Pacofy te avisa y no la repite.
+
 ### Micrófono
 En el recuadro de YouTube, el botón 🎤 dicta el nombre de la canción. Si el iPhone no lo permite dentro de la app, toca el recuadro y usa el 🎤 del teclado.
 
