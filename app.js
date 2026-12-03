@@ -568,13 +568,6 @@ function renderAdd() {
     <p class="hint" style="margin-top:10px">Si en el selector no aparece alguna carpeta (por ejemplo la del PC), usa «Ver todas las carpetas y archivos»: muestra todo sin filtrar y Pacofy se queda solo con el audio y el vídeo.</p>
   </div>
   <div class="card">
-    <h3>⬇️ ¿No ves la carpeta TDownloader?</h3>
-    <p>1. Abre <b>TDownloader</b> y busca la descarga.</p>
-    <p>2. Toca compartir / exportar (o mantén pulsado el archivo) y elige <b>Guardar en Archivos</b>. Guárdalo en <b>En mi iPhone</b>.</p>
-    <p>3. Vuelve a Pacofy y pulsa <b>Elegir canciones</b>.</p>
-    <p>Si en TDownloader solo sale <b>Guardar vídeo</b>, se guarda en Fotos: entonces usa <b>Elegir vídeos</b> › <b>Fototeca</b>.</p>
-  </div>
-  <div class="card">
     <h3>▶️ Desde YouTube</h3>
     <p>Pega enlaces de YouTube o escribe nombres de canciones, <b>una por línea</b> (por ejemplo: <i>Rosalía - Despechá</i>). Se buscan, se convierten a mp3 en tu PC y se guardan aquí.</p>
     ${server ? "" : `<p style="color:var(--danger)">Primero conecta tu PC en Ajustes.</p>`}
