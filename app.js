@@ -145,6 +145,7 @@ async function importFiles(files, playlistId) {
   if (lastError) msg += `\n${lastError}`;
   toast(msg, lastError ? 9000 : 3500);
   render();
+  autoLyrics();
 }
 
 // ---------- Listas ----------
@@ -331,10 +332,10 @@ function parseLrc(text) {
   return out.sort((a, b) => a.t - b.t);
 }
 
-async function fetchLyrics(song) {
+async function fetchLyrics(song, useAudio = true) {
   const q = (o) => Object.entries(o).filter(([, v]) => v).map(([k, v]) => `${k}=${encodeURIComponent(v)}`).join("&");
   const title = song.title, artist = song.artist || "";
-  const dur = Math.round(song.duration || audio.duration || 0);
+  const dur = Math.round(song.duration || (useAudio ? audio.duration : 0) || 0);
   let hit = null;
   try {
     const r = await fetch(`https://lrclib.net/api/get?${q({ artist_name: artist, track_name: title, duration: dur || "" })}`);
@@ -398,6 +399,31 @@ async function showLyrics(force = false) {
     box.innerHTML = `<div class="lmsg">No he encontrado la letra de «${esc(song.title)}»${song.artist ? ` de ${esc(song.artist)}` : ""}.<br><br>
       Si el título o el artista no están bien escritos, corrígelos con <b>Editar</b> y vuelve a intentarlo.</div>
       <button class="btn secondary" data-lyr="again">Buscar otra vez</button>`;
+  }
+}
+
+// Busca en segundo plano la letra de las canciones que aún no la tienen
+let lyricsWorker = false;
+async function autoLyrics() {
+  if (lyricsWorker) return;
+  lyricsWorker = true;
+  try {
+    while (navigator.onLine !== false) {
+      const song = songList().find((s) => !S.memBlobs.has(s.id) && !s.isVideo &&
+        (!s.lyrics || (!s.lyrics.synced && !s.lyrics.checkedAt)));
+      if (!song) break;
+      try {
+        const found = await fetchLyrics(song, false);
+        if (!song.lyrics || found.synced) song.lyrics = { ...found, checkedAt: Date.now() };
+        else song.lyrics.checkedAt = Date.now();
+        await saveSong(song);
+      } catch {
+        break; // sin conexión: se reintenta la próxima vez
+      }
+      await new Promise((r) => setTimeout(r, 1200));
+    }
+  } finally {
+    lyricsWorker = false;
   }
 }
 
@@ -571,7 +597,11 @@ function renderAdd() {
     <h3>▶️ Desde YouTube</h3>
     <p>Pega enlaces de YouTube o escribe nombres de canciones, <b>una por línea</b> (por ejemplo: <i>Rosalía - Despechá</i>). Se buscan, se convierten a mp3 en tu PC y se guardan aquí.</p>
     ${server ? "" : `<p style="color:var(--danger)">Primero conecta tu PC en Ajustes.</p>`}
-    <textarea id="yt-input" placeholder="https://youtu.be/...&#10;Estopa - La raja de tu falda&#10;Melendi - Caminando por la vida"></textarea>
+    <div style="position:relative">
+      <textarea id="yt-input" placeholder="https://youtu.be/...&#10;Estopa - La raja de tu falda&#10;Melendi - Caminando por la vida" style="padding-right:56px"></textarea>
+      <button class="icon-btn mic" data-action="mic" data-target="yt-input" aria-label="Dictar" style="position:absolute;right:4px;top:4px">🎤</button>
+    </div>
+    <p class="hint">Pulsa 🎤 y di el nombre de la canción. Se añade como una línea nueva. Puedes poner hasta 10 de golpe.</p>
     <label class="field">Añadir a la lista
       <select id="yt-target">${playlistOptions(S.settings.targetPlaylist)}</select></label>
     <button class="btn" data-action="yt-go" ${server ? "" : "disabled"}>Buscar y convertir</button>
@@ -614,7 +644,7 @@ function renderSettings() {
   <div class="card">
     <button class="btn danger" data-action="wipe">Borrar todo</button>
   </div>
-  <p class="hint" style="text-align:center">Pacofy 1.2</p>`;
+  <p class="hint" style="text-align:center">Pacofy 1.3</p>`;
 }
 
 async function fillStorage() {
@@ -687,12 +717,25 @@ function songMenu(id, plId, i) {
   sheet(`<h2>${esc(s.title)}</h2><p class="hint">${esc(s.artist || "Artista desconocido")}</p>
     <button class="opt" data-action="m-next" data-id="${id}">Sonar a continuación</button>
     <button class="opt" data-action="m-queue" data-id="${id}">Añadir a la cola</button>
-    <button class="opt" data-action="m-addlist" data-id="${id}">Añadir a una lista…</button>
+    <button class="opt" data-action="m-addlist" data-id="${id}">Listas (marcar en cuáles está)…</button>
     <button class="opt" data-action="m-fav" data-id="${id}">${s.favorite ? "Quitar de favoritas" : "Añadir a favoritas ♥"}</button>
     <button class="opt" data-action="m-edit" data-id="${id}">Editar (título, artista, género…)</button>
     ${s.artist ? `<button class="opt" data-action="m-artist" data-id="${id}">Ver artista</button>` : ""}
     ${plId ? `<button class="opt danger" data-action="m-remove-pl" data-pl="${plId}" data-i="${i}">Quitar de esta lista</button>` : ""}
     <button class="opt danger" data-action="m-delete" data-id="${id}">Borrar del iPhone</button>`);
+}
+
+function listsSheet(id) {
+  const s = S.songs.get(id);
+  if (!s) return;
+  sheet(`<h2>Listas</h2><p class="hint">${esc(s.title)}${s.artist ? " · " + esc(s.artist) : ""}</p>
+    <ul class="list" id="song-lists">${S.playlists.map((p) => `<li class="row">
+      <label style="display:flex;gap:12px;align-items:center;width:100%">
+        <input type="checkbox" data-song="${id}" data-pl="${p.id}" ${p.songIds.includes(id) ? "checked" : ""} style="width:24px;height:24px;flex:none">
+        <div class="text"><div class="t">${esc(p.name)}</div><div class="s">${p.songIds.length} ${p.songIds.length === 1 ? "canción" : "canciones"}</div></div></label></li>`).join("") ||
+      `<p class="hint">Todavía no tienes listas.</p>`}</ul>
+    <button class="btn secondary" data-action="lists-new" data-id="${id}">＋ Nueva lista con esta canción</button>
+    <button class="btn" data-action="close-sheet">Hecho</button>`);
 }
 
 function pickPlaylistSheet(ids) {
@@ -817,7 +860,7 @@ async function pollJobs() {
           if (!r.ok) throw new Error();
           const data = await r.json();
           Object.assign(j, { ...data, target: j.target });
-          if (data.status === "listo") await saveJob(j);
+          if (data.status === "listo") { await saveJob(j); autoLyrics(); }
         } catch { /* reintenta luego */ }
       }
       refreshJobs();
@@ -877,6 +920,42 @@ async function testServer() {
   } catch {
     st.innerHTML = `<span class="status-dot bad"></span>No responde. Comprueba que el PC está encendido con Pacofy abierto${location.protocol === "https:" && base.startsWith("http:") ? ", y usa la dirección https" : ""}.`;
   }
+}
+
+// ---------- Voz ----------
+let recognizing = null;
+function dictate(targetId, btn) {
+  const target = document.getElementById(targetId);
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (recognizing) { recognizing.stop(); return; }
+  if (!SR) {
+    target.focus();
+    toast("Tu iPhone no deja usar el micrófono aquí. Usa el 🎤 del teclado para dictar.", 5000);
+    return;
+  }
+  const rec = new SR();
+  rec.lang = "es-ES";
+  rec.interimResults = false;
+  rec.maxAlternatives = 1;
+  recognizing = rec;
+  btn.classList.add("listening");
+  toast("Te escucho…", 8000);
+  rec.onresult = (e) => {
+    const text = [...e.results].map((r) => r[0].transcript).join(" ").trim();
+    if (!text) return;
+    const nice = text.charAt(0).toUpperCase() + text.slice(1);
+    target.value = (target.value.trim() ? target.value.trim() + "\n" : "") + nice;
+    toast(`«${nice}»`, 2500);
+  };
+  rec.onerror = (e) => {
+    const msg = e.error === "not-allowed" || e.error === "service-not-allowed"
+      ? "No tengo permiso para el micrófono. Usa el 🎤 del teclado para dictar."
+      : e.error === "no-speech" ? "No te he oído. Vuelve a intentarlo." : "El micrófono ha fallado. Usa el 🎤 del teclado.";
+    toast(msg, 5000);
+    if (e.error !== "no-speech") target.focus();
+  };
+  rec.onend = () => { recognizing = null; btn.classList.remove("listening"); };
+  try { rec.start(); } catch { recognizing = null; btn.classList.remove("listening"); target.focus(); }
 }
 
 // ---------- Copias ----------
@@ -979,7 +1058,13 @@ document.addEventListener("click", async (e) => {
     }
     case "m-next": closeSheet(); playNext(id); break;
     case "m-queue": closeSheet(); addToQueue(id); break;
-    case "m-addlist": pickPlaylistSheet([id]); break;
+    case "m-addlist": listsSheet(id); break;
+    case "lists-new": {
+      const name = await ask("Nombre de la lista");
+      if (name) { const p = await createPlaylist(name); await addToPlaylist(p.id, [id], true); render(); }
+      listsSheet(id);
+      break;
+    }
     case "m-fav": {
       const s = S.songs.get(id); s.favorite = !s.favorite; await saveSong(s); closeSheet(); render(); updatePlayerUI();
       toast(s.favorite ? "Añadida a favoritas ♥" : "Quitada de favoritas"); break;
@@ -1048,6 +1133,7 @@ document.addEventListener("click", async (e) => {
     }
     case "q-jump": P.index = Number(el.dataset.i); closeSheet(); loadCurrent(true); break;
     case "yt-go": startYoutube(); break;
+    case "mic": dictate(el.dataset.target, el); break;
     case "clear-jobs": S.jobs = S.jobs.filter((j) => !["listo", "error"].includes(j.status)); refreshJobs(); break;
     case "save-server": {
       let v = $("#server-url").value.trim();
@@ -1111,7 +1197,18 @@ $("#player-fav").addEventListener("click", async () => {
   s.favorite = !s.favorite; await saveSong(s); updatePlayerUI(); render();
 });
 $("#player-edit").addEventListener("click", () => current() && editSheet(current().id));
-$("#player-addlist").addEventListener("click", () => current() && pickPlaylistSheet([current().id]));
+$("#player-addlist").addEventListener("click", () => current() && listsSheet(current().id));
+$("#sheet").addEventListener("change", async (e) => {
+  const cb = e.target.closest("input[data-song][data-pl]");
+  if (!cb) return;
+  const p = S.playlists.find((x) => x.id === cb.dataset.pl);
+  const sid = cb.dataset.song;
+  if (cb.checked) { if (!p.songIds.includes(sid)) p.songIds.push(sid); }
+  else p.songIds = p.songIds.filter((x) => x !== sid);
+  await savePlaylist(p);
+  cb.closest("li").querySelector(".s").textContent = `${p.songIds.length} ${p.songIds.length === 1 ? "canción" : "canciones"}`;
+  render();
+});
 $("#player-queue").addEventListener("click", queueSheet);
 $("#player-lyrics").addEventListener("click", toggleLyrics);
 $("#lyrics").addEventListener("click", (e) => {
@@ -1147,6 +1244,8 @@ audio.addEventListener("error", () => {
   navigator.storage?.persist?.().catch(() => {});
   setupMediaSession();
   render();
+  setTimeout(autoLyrics, 3000);
+  window.addEventListener("online", autoLyrics);
   updatePlayerUI();
   if ("serviceWorker" in navigator && location.protocol !== "file:") {
     navigator.serviceWorker.register("sw.js").catch((e) => console.warn("SW", e));

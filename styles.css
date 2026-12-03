@@ -142,3 +142,7 @@ label.field input, label.field select { margin-top: 6px; }
 .lyrics .lsrc { color: var(--muted); font-size: 12px; margin-top: 24px; text-align: center; }
 #player.show-lyrics .cover.big { display: none; }
 #player.show-lyrics #player-lyrics { background: var(--accent); color: #000; }
+
+.mic { background: var(--bg2); }
+.mic.listening { background: var(--danger); animation: pulse 1s infinite; }
+@keyframes pulse { 50% { transform: scale(1.12); } }
