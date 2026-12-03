@@ -19,6 +19,19 @@ Pestaña **Añadir** › **Elegir archivos** › **Explorar** › **En mi iPhone
 - Si el mp3 tiene título, artista y carátula, se usan. Si no, se sacan del nombre del archivo ("Artista - Canción").
 - Los vídeos se pueden importar y se escucha su sonido. Pero ocupan más que un mp3.
 
+### Importar desde la carpeta compartida del PC
+En la app **Archivos** del iPhone: **⋯ › Conectarse al servidor** › escribe `smb://192.168.1.36` › usuario y contraseña de Windows.
+La carpeta **iPhone** aparecerá en Archivos (en **Compartido**). Desde Pacofy, **Elegir vídeos** o **Elegir canciones** › **Explorar** › esa carpeta.
+Solo funciona con el iPhone en el wifi de casa.
+
+### Letras
+En el reproductor pulsa **Letra**. Se busca en LRCLIB (gratis) y, si existe, va **sincronizada**: la línea que suena se ilumina y puedes tocar una línea para saltar ahí.
+Se busca por internet la primera vez y luego queda guardada. Si no la encuentra, corrige título o artista con **Editar** y pulsa **Buscar otra vez**.
+
+### En el coche (CarPlay / Bluetooth)
+El coche muestra el **título, artista y carátula** que le manda Pacofy. Para que salgan bien, corrígelos con **Editar**.
+El coche **no** muestra letras: eso lo hace solo Pacofy en el iPhone.
+
 ### Clasificar y hacer listas
 - Botón **⋯** de cada canción: editar título, artista, álbum y género, marcar favorita, añadir a una lista, sonar a continuación…
 - Pestaña **Listas**: crear listas, añadir canciones, ordenarlas, reproducir en aleatorio.
@@ -48,6 +61,7 @@ Melendi - Caminando por la vida
 ```
 
 Elige la lista, pulsa **Buscar y convertir**, y en un rato aparecen en tu biblioteca y en la lista.
+Cada mp3 lleva dentro título, artista, álbum, carátula cuadrada y la letra (normal y sincronizada) si existe, así que también se ven bien si los pasas a un USB para el coche.
 Los mp3 se hacen a 160 kbps (unos 3–4 MB por canción) y el PC los borra al día siguiente.
 
 ### Si YouTube deja de funcionar

@@ -26,6 +26,6 @@ if not exist ".venv" (
   python -m venv .venv
 )
 rem Actualiza yt-dlp en cada arranque: YouTube cambia a menudo.
-".venv\Scripts\python.exe" -m pip install -q -U pip yt-dlp
+".venv\Scripts\python.exe" -m pip install -q -U pip yt-dlp mutagen
 ".venv\Scripts\python.exe" pacofy_server.py
 pause

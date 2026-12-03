@@ -37,6 +37,26 @@ function parseApic(bytes) {
   return new Blob([bytes.subarray(i)], { type: mime.includes("/") ? mime : "image/" + mime.toLowerCase() });
 }
 
+function parseUslt(bytes) {
+  // codificación (1) + idioma (3) + descripción terminada en 0 + texto
+  const enc = bytes[0];
+  let i = 4;
+  if (enc === 1 || enc === 2) {
+    while (i + 1 < bytes.length && !(bytes[i] === 0 && bytes[i + 1] === 0)) i += 2;
+    i += 2;
+  } else {
+    while (i < bytes.length && bytes[i] !== 0) i++;
+    i += 1;
+  }
+  const body = new Uint8Array(bytes.length - i + 1);
+  body[0] = enc;
+  body.set(bytes.subarray(i), 1);
+  const label = enc === 0 ? "latin1" : enc === 1 ? "utf-16" : enc === 2 ? "utf-16be" : "utf-8";
+  let text;
+  try { text = new TextDecoder(label).decode(body.subarray(1)); } catch { text = ""; }
+  return text.replace(/\u0000+$/g, "").replace(/\r\n?/g, "\n").trim();
+}
+
 const GENRES = ["Blues","Classic Rock","Country","Dance","Disco","Funk","Grunge","Hip-Hop","Jazz","Metal","New Age","Oldies","Other","Pop","R&B","Rap","Reggae","Rock","Techno","Industrial","Alternative","Ska","Death Metal","Pranks","Soundtrack","Euro-Techno","Ambient","Trip-Hop","Vocal","Jazz+Funk","Fusion","Trance","Classical","Instrumental","Acid","House","Game","Sound Clip","Gospel","Noise","Alternative Rock","Bass","Soul","Punk","Space","Meditative","Instrumental Pop","Instrumental Rock","Ethnic","Gothic","Darkwave","Techno-Industrial","Electronic","Pop-Folk","Eurodance","Dream","Southern Rock","Comedy","Cult","Gangsta","Top 40","Christian Rap","Pop/Funk","Jungle","Native American","Cabaret","New Wave","Psychedelic","Rave","Showtunes","Trailer","Lo-Fi","Tribal","Acid Punk","Acid Jazz","Polka","Retro","Musical","Rock & Roll","Hard Rock"];
 
 function cleanGenre(g) {
@@ -69,6 +89,9 @@ export async function readId3(file) {
     else if (id === "TPE1") out.artist = decodeText(data);
     else if (id === "TALB") out.album = decodeText(data);
     else if (id === "TCON") out.genre = cleanGenre(decodeText(data));
+    else if (id === "USLT" && !out.lyrics) {
+      try { out.lyrics = parseUslt(data); } catch { /* sin letra */ }
+    }
     else if (id === "APIC" && !out.cover) {
       try { out.cover = parseApic(data); } catch { /* sin carátula */ }
     }

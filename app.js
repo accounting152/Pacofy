@@ -112,6 +112,7 @@ async function importFiles(files, playlistId) {
         isVideo,
         source: "archivos",
         hasCover: !!tags.cover,
+        lyrics: tags.lyrics ? { synced: /^\[\d+:\d/m.test(tags.lyrics) ? tags.lyrics : "", plain: tags.lyrics, source: "mp3" } : null,
         addedAt: Date.now() + i,
         plays: 0,
       };
@@ -197,6 +198,7 @@ async function loadCurrent(autoplay) {
   saveSong(song);
   updatePlayerUI();
   updateMediaSession();
+  if ($("#player").classList.contains("show-lyrics")) showLyrics();
   if (!song.duration) audio.addEventListener("loadedmetadata", () => {
     if (isFinite(audio.duration)) { song.duration = Math.round(audio.duration); saveSong(song); }
   }, { once: true });
@@ -312,6 +314,112 @@ function setupMediaSession() {
   h("previoustrack", prev);
   h("nexttrack", () => next());
   h("seekto", (e) => { if (e.seekTime != null) audio.currentTime = e.seekTime; });
+}
+
+
+// ---------- Letras ----------
+const L = { lines: [], songId: null, active: -1, loading: false, userScroll: 0 };
+
+function parseLrc(text) {
+  const out = [];
+  for (const raw of (text || "").split(/\n/)) {
+    const stamps = [...raw.matchAll(/\[(\d+):(\d+(?:[.:]\d+)?)\]/g)];
+    if (!stamps.length) continue;
+    const words = raw.replace(/\[[^\]]*\]/g, "").trim();
+    for (const m of stamps) out.push({ t: Number(m[1]) * 60 + Number(m[2].replace(":", ".")), text: words });
+  }
+  return out.sort((a, b) => a.t - b.t);
+}
+
+async function fetchLyrics(song) {
+  const q = (o) => Object.entries(o).filter(([, v]) => v).map(([k, v]) => `${k}=${encodeURIComponent(v)}`).join("&");
+  const title = song.title, artist = song.artist || "";
+  const dur = Math.round(song.duration || audio.duration || 0);
+  let hit = null;
+  try {
+    const r = await fetch(`https://lrclib.net/api/get?${q({ artist_name: artist, track_name: title, duration: dur || "" })}`);
+    if (r.ok) hit = await r.json();
+  } catch { /* sin conexión */ }
+  if (!hit || !(hit.syncedLyrics || hit.plainLyrics)) {
+    const r = await fetch(`https://lrclib.net/api/search?${q({ track_name: title, artist_name: artist })}`);
+    if (!r.ok) throw new Error("red");
+    let list = (await r.json()).filter((x) => x.syncedLyrics || x.plainLyrics);
+    if (!list.length && artist) {
+      const r2 = await fetch(`https://lrclib.net/api/search?${q({ q: `${artist} ${title}` })}`);
+      if (r2.ok) list = (await r2.json()).filter((x) => x.syncedLyrics || x.plainLyrics);
+    }
+    list.sort((a, b) => (!a.syncedLyrics - !b.syncedLyrics) || (dur ? Math.abs(a.duration - dur) - Math.abs(b.duration - dur) : 0));
+    hit = list[0] || null;
+  }
+  return hit ? { synced: hit.syncedLyrics || "", plain: hit.plainLyrics || "", source: "LRCLIB" } : { synced: "", plain: "", source: "none" };
+}
+
+async function showLyrics(force = false) {
+  const box = $("#lyrics");
+  const song = current();
+  if (!song) return;
+  L.songId = song.id; L.active = -1;
+  // Busca si no hay letra, si se pide otra, o si la del mp3 no está sincronizada (una vez)
+  const want = !song.lyrics || force || (!song.lyrics.synced && !song.lyrics.checkedAt);
+  if (want && !L.loading) {
+    if (!song.lyrics || force) {
+      box.className = "lyrics plain";
+      box.innerHTML = `<div class="lmsg">Buscando la letra…</div>`;
+    }
+    L.loading = true;
+    try {
+      const found = await fetchLyrics(song);
+      if (!song.lyrics || force || found.synced) song.lyrics = { ...found, checkedAt: Date.now() };
+      else song.lyrics.checkedAt = Date.now();
+      await saveSong(song);
+    } catch {
+      L.loading = false;
+      if (!song.lyrics) {
+        box.innerHTML = `<div class="lmsg">Sin conexión. La letra se busca por internet la primera vez; luego queda guardada.</div>`;
+        return;
+      }
+    }
+    L.loading = false;
+    if (current()?.id !== song.id) return showLyrics();
+  }
+  const ly = song.lyrics || {};
+  L.lines = parseLrc(ly.synced);
+  if (L.lines.length) {
+    box.className = "lyrics";
+    box.innerHTML = L.lines.map((l, i) => `<p class="ln" data-li="${i}">${esc(l.text || "♪")}</p>`).join("") +
+      `<div class="lsrc">Letra: ${esc(ly.source || "")} · <a href="#" data-lyr="again" style="color:inherit">buscar otra</a></div>`;
+    syncLyrics(true);
+  } else if (ly.plain) {
+    box.className = "lyrics plain";
+    box.innerHTML = ly.plain.split("\n").map((t) => `<p class="ln">${esc(t) || "&nbsp;"}</p>`).join("") +
+      `<div class="lsrc">Letra sin sincronizar (${esc(ly.source || "")}) · <a href="#" data-lyr="again" style="color:inherit">buscar otra</a></div>`;
+  } else {
+    box.className = "lyrics plain";
+    box.innerHTML = `<div class="lmsg">No he encontrado la letra de «${esc(song.title)}»${song.artist ? ` de ${esc(song.artist)}` : ""}.<br><br>
+      Si el título o el artista no están bien escritos, corrígelos con <b>Editar</b> y vuelve a intentarlo.</div>
+      <button class="btn secondary" data-lyr="again">Buscar otra vez</button>`;
+  }
+}
+
+function syncLyrics(jump = false) {
+  if (!L.lines.length || L.songId !== current()?.id || !$("#player").classList.contains("show-lyrics")) return;
+  const t = audio.currentTime + 0.25;
+  let i = -1;
+  for (let k = 0; k < L.lines.length; k++) { if (L.lines[k].t <= t) i = k; else break; }
+  if (i === L.active && !jump) return;
+  L.active = i;
+  const box = $("#lyrics");
+  box.querySelectorAll(".ln").forEach((el, k) => { el.classList.toggle("on", k === i); el.classList.toggle("past", k < i); });
+  const el = box.querySelector(`[data-li="${Math.max(0, i)}"]`);
+  if (el && Date.now() - L.userScroll > 3000) box.scrollTo({ top: el.offsetTop - box.clientHeight / 2 + el.clientHeight / 2, behavior: jump ? "auto" : "smooth" });
+}
+
+function toggleLyrics() {
+  const pl = $("#player");
+  const on = !pl.classList.contains("show-lyrics");
+  pl.classList.toggle("show-lyrics", on);
+  $("#lyrics").classList.toggle("hidden", !on);
+  if (on) showLyrics();
 }
 
 // ---------- Vistas ----------
@@ -511,7 +619,7 @@ function renderSettings() {
   <div class="card">
     <button class="btn danger" data-action="wipe">Borrar todo</button>
   </div>
-  <p class="hint" style="text-align:center">Pacofy 1.0</p>`;
+  <p class="hint" style="text-align:center">Pacofy 1.1</p>`;
 }
 
 async function fillStorage() {
@@ -742,6 +850,7 @@ async function saveJob(j) {
       id: uid(), title: cleanYoutubeTitle(j.title || j.input), artist: j.artist || "", album: j.album || "", genre: "",
       favorite: false, duration: j.duration || 0, size: blob.size, fileName: `${j.artist} - ${j.title}.mp3`,
       mime: "audio/mpeg", isVideo: false, source: "youtube", sourceUrl: j.source_url || "", hasCover: !!cover,
+      lyrics: (j.lyrics_synced || j.lyrics_plain) ? { synced: j.lyrics_synced || "", plain: j.lyrics_plain || "", source: "LRCLIB" } : null,
       addedAt: Date.now(), plays: 0,
     };
     await db.addSong(song, blob, cover);
@@ -908,11 +1017,15 @@ document.addEventListener("click", async (e) => {
     }
     case "e-save": {
       const s = S.songs.get(id);
+      const oldKey = `${s.title}|${s.artist}`;
       s.title = $("#e-title").value.trim() || s.title;
       s.artist = $("#e-artist").value.trim();
+      if (oldKey !== `${s.title}|${s.artist}` && s.lyrics?.source !== "mp3") s.lyrics = null; // volver a buscar la letra
       s.album = $("#e-album").value.trim();
       s.genre = $("#e-genre").value.trim();
-      await saveSong(s); closeSheet(); render(); updatePlayerUI(); updateMediaSession(); toast("Guardado"); break;
+      await saveSong(s); closeSheet(); render(); updatePlayerUI(); updateMediaSession(); toast("Guardado");
+      if (current()?.id === id && $("#player").classList.contains("show-lyrics")) showLyrics();
+      break;
     }
     case "close-sheet": closeSheet(); break;
     case "pl-rename": {
@@ -987,7 +1100,7 @@ $("#player-close").addEventListener("click", closePlayer);
 let touchY = null;
 $("#player").addEventListener("touchstart", (e) => { touchY = e.touches[0].clientY; }, { passive: true });
 $("#player").addEventListener("touchend", (e) => {
-  if (touchY != null && e.changedTouches[0].clientY - touchY > 120 && e.target.id !== "seek") closePlayer();
+  if (touchY != null && e.changedTouches[0].clientY - touchY > 120 && e.target.id !== "seek" && !e.target.closest("#lyrics")) closePlayer();
   touchY = null;
 });
 $("#mini-play").addEventListener("click", togglePlay);
@@ -1004,11 +1117,19 @@ $("#player-fav").addEventListener("click", async () => {
 $("#player-edit").addEventListener("click", () => current() && editSheet(current().id));
 $("#player-addlist").addEventListener("click", () => current() && pickPlaylistSheet([current().id]));
 $("#player-queue").addEventListener("click", queueSheet);
+$("#player-lyrics").addEventListener("click", toggleLyrics);
+$("#lyrics").addEventListener("click", (e) => {
+  const again = e.target.closest("[data-lyr=again]");
+  if (again) { e.preventDefault(); showLyrics(true); return; }
+  const ln = e.target.closest("[data-li]");
+  if (ln) { audio.currentTime = L.lines[Number(ln.dataset.li)].t; L.userScroll = 0; syncLyrics(true); }
+});
+for (const ev of ["touchmove", "wheel"]) $("#lyrics").addEventListener(ev, () => { L.userScroll = Date.now(); }, { passive: true });
 const seek = $("#seek");
 seek.addEventListener("input", () => { seeking = true; const d = audio.duration || 0; $("#t-cur").textContent = fmt((seek.value / 1000) * d); });
 seek.addEventListener("change", () => { const d = audio.duration || 0; if (d) audio.currentTime = (seek.value / 1000) * d; seeking = false; });
 
-audio.addEventListener("timeupdate", updateProgress);
+audio.addEventListener("timeupdate", () => { updateProgress(); syncLyrics(); });
 audio.addEventListener("play", updatePlayerUI);
 audio.addEventListener("pause", updatePlayerUI);
 audio.addEventListener("ended", () => next(true));
