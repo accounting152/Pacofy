@@ -564,6 +564,8 @@ function renderAdd() {
       <select id="import-target">${playlistOptions(S.settings.targetPlaylist)}</select></label>
     <button class="btn" data-action="import" data-kind="audio">Elegir canciones</button>
     <button class="btn secondary" data-action="import" data-kind="video">Elegir vídeos (Fototeca o Archivos)</button>
+    <button class="btn secondary" data-action="import" data-kind="any">Ver todas las carpetas y archivos</button>
+    <p class="hint" style="margin-top:10px">Si en el selector no aparece alguna carpeta (por ejemplo la del PC), usa «Ver todas las carpetas y archivos»: muestra todo sin filtrar y Pacofy se queda solo con el audio y el vídeo.</p>
   </div>
   <div class="card">
     <h3>⬇️ ¿No ves la carpeta TDownloader?</h3>
@@ -619,7 +621,7 @@ function renderSettings() {
   <div class="card">
     <button class="btn danger" data-action="wipe">Borrar todo</button>
   </div>
-  <p class="hint" style="text-align:center">Pacofy 1.1</p>`;
+  <p class="hint" style="text-align:center">Pacofy 1.2</p>`;
 }
 
 async function fillStorage() {
@@ -960,7 +962,8 @@ document.addEventListener("click", async (e) => {
       importFiles._target = target;
       const fi = $("#file-input");
       // Solo audio: iOS abre directamente Archivos. Con vídeo: ofrece Fototeca, cámara o Archivos.
-      fi.accept = el.dataset.kind === "video"
+      if (el.dataset.kind === "any") fi.removeAttribute("accept"); // sin filtro: el selector enseña todas las carpetas
+      else fi.accept = el.dataset.kind === "video"
         ? "video/*,.mp4,.mov,.m4v,.webm"
         : "audio/*,.mp3,.m4a,.aac,.wav,.flac,.ogg,.opus,.aiff";
       fi.click();

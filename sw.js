@@ -1,5 +1,5 @@
 // Guarda la app para que funcione sin internet.
-const CACHE = "pacofy-v2";
+const CACHE = "pacofy-v3";
 const SHELL = ["./", "index.html", "styles.css", "app.js", "db.js", "tags.js", "manifest.webmanifest",
   "icons/icon-180.png", "icons/icon-192.png", "icons/icon-512.png"];
 
