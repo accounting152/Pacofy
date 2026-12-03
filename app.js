@@ -605,7 +605,7 @@ function renderAdd() {
     <label class="field">Añadir a la lista
       <select id="yt-target">${playlistOptions(S.settings.targetPlaylist)}</select></label>
     <button class="btn" data-action="yt-go" ${server ? "" : "disabled"}>Buscar y convertir</button>
-    <div style="display:flex;gap:8px">
+    <div style="display:${S.settings.ai ? "flex" : "none"};gap:8px">
       <button class="btn secondary" style="flex:1" data-action="ai-suggest" ${server ? "" : "disabled"}>✨ Sugerencias</button>
       <button class="btn secondary" style="flex:1" data-action="ai-params" ${server ? "" : "disabled"}>🎯 Parámetros</button>
     </div>
@@ -967,6 +967,7 @@ async function testServer() {
   try {
     const r = await fetch(base + "/api/status", { cache: "no-store" });
     const d = await r.json();
+    if (S.settings.ai !== !!d.ai) { S.settings.ai = !!d.ai; saveSettings(); }
     if (!d.ffmpeg) st.innerHTML = `<span class="status-dot bad"></span>Conectado, pero al PC le falta ffmpeg.`;
     else st.innerHTML = `<span class="status-dot ok"></span>¡Conectado con tu PC!`;
   } catch {
@@ -1318,6 +1319,10 @@ audio.addEventListener("error", () => {
   setupMediaSession();
   render();
   setTimeout(autoLyrics, 3000);
+  // Comprueba si el PC tiene activadas las sugerencias con IA (los botones solo salen si es así)
+  if (serverBase()) fetch(serverBase() + "/api/status", { cache: "no-store" }).then((r) => r.json()).then((d) => {
+    if (S.settings.ai !== !!d.ai) { S.settings.ai = !!d.ai; saveSettings(); if (S.tab === "add") render(); }
+  }).catch(() => {});
   window.addEventListener("online", autoLyrics);
   updatePlayerUI();
   if ("serviceWorker" in navigator && location.protocol !== "file:") {
