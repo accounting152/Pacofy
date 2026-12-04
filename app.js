@@ -743,7 +743,7 @@ function renderSettings() {
   <div class="card">
     <button class="btn danger" data-action="wipe">Borrar todo</button>
   </div>
-  <p class="hint" style="text-align:center">Pacofy 1.5</p>`;
+  <p class="hint" style="text-align:center">Pacofy 1.6</p>`;
 }
 
 async function fillStorage() {
