@@ -197,18 +197,35 @@ function shuffleInPlace(a) {
 
 function current() { return S.songs.get(P.queue[P.index]); }
 
+// Pone la canción en el reproductor. En iPhone suena mejor si el audio se sirve
+// como un archivo normal (a través de la app sin conexión) que como "blob".
+async function setSource(song, useBlob) {
+  const oldUrl = P.currentUrl;
+  P.currentUrl = null;
+  if (!useBlob && navigator.serviceWorker?.controller) {
+    audio.src = `media/${encodeURIComponent(song.id)}?t=${Date.now()}`;
+    P.srcMode = "sw";
+  } else {
+    const blob = S.memBlobs.get(song.id) || await db.getBlob("audio", song.id).catch(() => null);
+    if (!blob) { toast("No encuentro el audio de esta canción. Prueba «Restaurar desde el PC»."); return false; }
+    if (blob.size < 2000) { toast("El audio de esta canción está vacío. Prueba «Restaurar desde el PC»."); return false; }
+    P.currentUrl = URL.createObjectURL(blob);
+    audio.src = P.currentUrl;
+    P.srcMode = "blob";
+  }
+  audio.load();
+  if (oldUrl) setTimeout(() => URL.revokeObjectURL(oldUrl), 10000);
+  return true;
+}
+
 async function loadCurrent(autoplay) {
   const song = current();
   if (!song) return;
-  const blob = S.memBlobs.get(song.id) || await db.getBlob("audio", song.id).catch(() => null);
-  if (!blob) { toast("No encuentro el audio de esta canción. Prueba «Restaurar desde el PC»."); return; }
-  if (blob.size < 2000) { toast("El audio de esta canción está vacío. Prueba «Restaurar desde el PC»."); return; }
-  const oldUrl = P.currentUrl;
-  P.currentUrl = URL.createObjectURL(blob);
-  audio.src = P.currentUrl;
-  audio.load();
-  // En iPhone, borrar la dirección anterior demasiado pronto puede dejar el audio mudo.
-  if (oldUrl) setTimeout(() => URL.revokeObjectURL(oldUrl), 10000);
+  P.errRetry = null;
+  if (!S.memBlobs.has(song.id)) {
+    if (!(await db.has("audio", song.id).catch(() => true))) { toast("No encuentro el audio de esta canción. Prueba «Restaurar desde el PC»."); return; }
+  }
+  if (!(await setSource(song, S.memBlobs.has(song.id)))) return;
   if (autoplay) safePlay(song.id);
   song.plays = (song.plays || 0) + 1;
   song.lastPlayed = Date.now();
@@ -222,28 +239,32 @@ async function loadCurrent(autoplay) {
   }, { once: true });
 }
 
-// Intenta reproducir y, si el iPhone se queda "atascado", vuelve a cargar la canción una vez.
+// Intenta reproducir. Si el iPhone se queda "atascado" (0:00), prueba la otra forma
+// de cargar el audio, y si aun así no va, avisa.
+async function retrySource(id, t) {
+  const song = current();
+  if (!song || song.id !== id) return false;
+  const useBlob = P.srcMode !== "blob";
+  if (!(await setSource(song, useBlob))) return false;
+  if (t) audio.addEventListener("loadedmetadata", () => { try { audio.currentTime = t; } catch { /* nada */ } }, { once: true });
+  return true;
+}
+
 async function safePlay(id, retried = false) {
   try {
     await audio.play();
   } catch (e) {
     console.warn(e);
     if (e.name === "NotAllowedError") { toast("Toca ▶ para empezar a escuchar"); updatePlayerUI(); return; }
-    if (!retried) { audio.load(); return safePlay(id, true); }
-    toast(`No suena (${e.name || e.message}). Cierra Pacofy del todo y ábrelo otra vez.`);
+    if (!retried && await retrySource(id, 0)) return safePlay(id, true);
+    toast(`No suena (${e.name || e.message}). Cierra Pacofy del todo y ábrelo otra vez.`, 6000);
     return;
   }
   const start = audio.currentTime;
-  setTimeout(() => {
+  setTimeout(async () => {
     if (current()?.id !== id || audio.paused || audio.currentTime > start + 0.5) return;
-    if (!retried) {
-      const t = audio.currentTime;
-      audio.load();
-      audio.addEventListener("loadedmetadata", () => { try { audio.currentTime = t; } catch { /* nada */ } }, { once: true });
-      safePlay(id, true);
-    } else {
-      toast(`La canción no arranca (estado ${audio.readyState}/${audio.networkState}). Cierra Pacofy del todo y ábrelo otra vez.`, 6000);
-    }
+    if (!retried && await retrySource(id, audio.currentTime)) safePlay(id, true);
+    else toast(`La canción no arranca (${P.srcMode} ${audio.readyState}/${audio.networkState}). Cierra Pacofy del todo y ábrelo otra vez.`, 6000);
   }, 4000);
 }
 
@@ -770,7 +791,7 @@ function renderSettings() {
   <div class="card">
     <button class="btn danger" data-action="wipe">Borrar todo</button>
   </div>
-  <p class="hint" style="text-align:center">Pacofy 1.7</p>`;
+  <p class="hint" style="text-align:center">Pacofy 1.8</p>`;
 }
 
 async function fillStorage() {
@@ -1522,6 +1543,8 @@ audio.addEventListener("ended", () => next(true));
 audio.addEventListener("error", () => {
   if (!audio.getAttribute("src")) return;
   const s = current();
+  if (s && !P.errRetry) { P.errRetry = s.id; retrySource(s.id, 0).then((ok) => ok && safePlay(s.id, true)); return; }
+  P.errRetry = null;
   toast(`No se puede reproducir «${s?.title || ""}». Saltando…`);
   setTimeout(() => next(true), 800);
 });

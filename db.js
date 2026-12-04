@@ -65,6 +65,7 @@ async function toStored(blob) {
 
 const raw = {
   getAll: async (store) => wrap((await open()).transaction(store).objectStore(store).getAll()),
+  has: async (store, key) => (await wrap((await open()).transaction(store).objectStore(store).count(key))) > 0,
   get: async (store, key) => wrap((await open()).transaction(store).objectStore(store).get(key)),
   put: (store, value, key) => tx([store], "readwrite", (t) => { t.objectStore(store).put(value, key); }),
   del: (store, key) => tx([store], "readwrite", (t) => { t.objectStore(store).delete(key); }),
