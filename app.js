@@ -201,13 +201,15 @@ async function loadCurrent(autoplay) {
   const song = current();
   if (!song) return;
   const blob = S.memBlobs.get(song.id) || await db.getBlob("audio", song.id).catch(() => null);
-  if (!blob) { toast("No encuentro el audio de esta canción"); return; }
-  if (P.currentUrl) URL.revokeObjectURL(P.currentUrl);
+  if (!blob) { toast("No encuentro el audio de esta canción. Prueba «Restaurar desde el PC»."); return; }
+  if (blob.size < 2000) { toast("El audio de esta canción está vacío. Prueba «Restaurar desde el PC»."); return; }
+  const oldUrl = P.currentUrl;
   P.currentUrl = URL.createObjectURL(blob);
   audio.src = P.currentUrl;
-  if (autoplay) {
-    try { await audio.play(); } catch (e) { console.warn(e); }
-  }
+  audio.load();
+  // En iPhone, borrar la dirección anterior demasiado pronto puede dejar el audio mudo.
+  if (oldUrl) setTimeout(() => URL.revokeObjectURL(oldUrl), 10000);
+  if (autoplay) safePlay(song.id);
   song.plays = (song.plays || 0) + 1;
   song.lastPlayed = Date.now();
   saveSong(song);
@@ -218,6 +220,31 @@ async function loadCurrent(autoplay) {
   if (!song.duration) audio.addEventListener("loadedmetadata", () => {
     if (isFinite(audio.duration)) { song.duration = Math.round(audio.duration); saveSong(song); }
   }, { once: true });
+}
+
+// Intenta reproducir y, si el iPhone se queda "atascado", vuelve a cargar la canción una vez.
+async function safePlay(id, retried = false) {
+  try {
+    await audio.play();
+  } catch (e) {
+    console.warn(e);
+    if (e.name === "NotAllowedError") { toast("Toca ▶ para empezar a escuchar"); updatePlayerUI(); return; }
+    if (!retried) { audio.load(); return safePlay(id, true); }
+    toast(`No suena (${e.name || e.message}). Cierra Pacofy del todo y ábrelo otra vez.`);
+    return;
+  }
+  const start = audio.currentTime;
+  setTimeout(() => {
+    if (current()?.id !== id || audio.paused || audio.currentTime > start + 0.5) return;
+    if (!retried) {
+      const t = audio.currentTime;
+      audio.load();
+      audio.addEventListener("loadedmetadata", () => { try { audio.currentTime = t; } catch { /* nada */ } }, { once: true });
+      safePlay(id, true);
+    } else {
+      toast(`La canción no arranca (estado ${audio.readyState}/${audio.networkState}). Cierra Pacofy del todo y ábrelo otra vez.`, 6000);
+    }
+  }, 4000);
 }
 
 function next(auto = false) {
@@ -241,7 +268,7 @@ function togglePlay() {
     if (all.length) playList(all.map((s) => s.id), 0);
     return;
   }
-  audio.paused ? audio.play() : audio.pause();
+  audio.paused ? safePlay(current().id) : audio.pause();
 }
 
 function toggleShuffle() {
@@ -325,7 +352,7 @@ function setupMediaSession() {
   if (!("mediaSession" in navigator)) return;
   const ms = navigator.mediaSession;
   const h = (a, fn) => { try { ms.setActionHandler(a, fn); } catch { /* no soportado */ } };
-  h("play", () => audio.play());
+  h("play", () => { const s = current(); s ? safePlay(s.id) : audio.play(); });
   h("pause", () => audio.pause());
   h("previoustrack", prev);
   h("nexttrack", () => next());
@@ -743,7 +770,7 @@ function renderSettings() {
   <div class="card">
     <button class="btn danger" data-action="wipe">Borrar todo</button>
   </div>
-  <p class="hint" style="text-align:center">Pacofy 1.6</p>`;
+  <p class="hint" style="text-align:center">Pacofy 1.7</p>`;
 }
 
 async function fillStorage() {
