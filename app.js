@@ -222,11 +222,18 @@ async function loadCurrent(autoplay) {
   const song = current();
   if (!song) return;
   P.errRetry = null;
-  if (!S.memBlobs.has(song.id)) {
-    if (!(await db.has("audio", song.id).catch(() => true))) { toast("No encuentro el audio de esta canción. Prueba «Restaurar desde el PC»."); return; }
+  P.advancing = false;
+  const mem = S.memBlobs.has(song.id);
+  if (!mem && navigator.serviceWorker?.controller) {
+    // Con la pantalla bloqueada (p. ej. en el coche) el iPhone solo deja seguir sonando
+    // si la siguiente canción se pone al momento, sin esperas. Por eso aquí no se espera nada.
+    setSource(song, false);
+    if (autoplay) safePlay(song.id);
+  } else {
+    if (!mem && !(await db.has("audio", song.id).catch(() => true))) { toast("No encuentro el audio de esta canción. Prueba «Restaurar desde el PC»."); return; }
+    if (!(await setSource(song, mem))) return;
+    if (autoplay) safePlay(song.id);
   }
-  if (!(await setSource(song, S.memBlobs.has(song.id)))) return;
-  if (autoplay) safePlay(song.id);
   song.plays = (song.plays || 0) + 1;
   song.lastPlayed = Date.now();
   saveSong(song);
@@ -791,7 +798,7 @@ function renderSettings() {
   <div class="card">
     <button class="btn danger" data-action="wipe">Borrar todo</button>
   </div>
-  <p class="hint" style="text-align:center">Pacofy 1.8</p>`;
+  <p class="hint" style="text-align:center">Pacofy 1.9</p>`;
 }
 
 async function fillStorage() {
@@ -1531,7 +1538,17 @@ const seek = $("#seek");
 seek.addEventListener("input", () => { seeking = true; const d = audio.duration || 0; $("#t-cur").textContent = fmt((seek.value / 1000) * d); });
 seek.addEventListener("change", () => { const d = audio.duration || 0; if (d) audio.currentTime = (seek.value / 1000) * d; seeking = false; });
 
-audio.addEventListener("timeupdate", () => { updateProgress(); syncLyrics(); updateCar(); });
+audio.addEventListener("timeupdate", () => {
+  updateProgress(); syncLyrics(); updateCar();
+  // Pasa a la siguiente justo antes de que acabe: si la canción llega a "terminar"
+  // con la pantalla bloqueada, el iPhone puede cortar el sonido de la siguiente.
+  const d = audio.duration;
+  if (!P.advancing && !audio.paused && isFinite(d) && d > 5 && d - audio.currentTime < 0.4 && P.repeat !== "one"
+      && (P.index < P.queue.length - 1 || P.repeat === "all")) {
+    P.advancing = true;
+    next(true);
+  }
+});
 $("#player-car").addEventListener("click", openCar);
 $("#car-close").addEventListener("click", closeCar);
 $("#car-play").addEventListener("click", () => { togglePlay(); });
@@ -1539,7 +1556,7 @@ $("#car-prev").addEventListener("click", prev);
 $("#car-next-btn").addEventListener("click", () => next());
 audio.addEventListener("play", () => { updatePlayerUI(); updateCar(); });
 audio.addEventListener("pause", () => { updatePlayerUI(); updateCar(); });
-audio.addEventListener("ended", () => next(true));
+audio.addEventListener("ended", () => { if (!P.advancing) next(true); });
 audio.addEventListener("error", () => {
   if (!audio.getAttribute("src")) return;
   const s = current();
@@ -1558,6 +1575,7 @@ audio.addEventListener("error", () => {
     return;
   }
   navigator.storage?.persist?.().catch(() => {});
+  try { if (navigator.audioSession) navigator.audioSession.type = "playback"; } catch { /* no disponible */ }
   setupMediaSession();
   render();
   setTimeout(autoLyrics, 3000);
