@@ -2,3 +2,5 @@ server/.venv/
 server/descargas/
 __pycache__/
 server/copia/
+server/usuarios.json
+server/usuarios.tmp

@@ -613,9 +613,10 @@ let ctxLists = {}; // listas de ids por contexto para reproducir
 function renderLibrary() {
   const all = songList();
   if (!all.length) {
-    return `<div class="empty">Todavía no tienes canciones.<br><br>
-      <button class="btn" data-action="import">Importar de Archivos</button>
-      <p class="hint" style="margin-top:14px">También puedes traerlas de TDownloader o convertirlas de YouTube en la pestaña <b>Añadir</b>.</p></div>`;
+    return `<div class="empty">${S.settings.user ? `Hola, ${esc(S.settings.user)}. ` : ""}Todavía no tienes canciones.<br><br>
+      ${S.settings.code ? `<button class="btn" data-action="go-add">Añadir canciones</button>`
+        : `<button class="btn" data-action="paste-invite">Pegar mi invitación</button>
+      <p class="hint" style="margin-top:14px">Copia la invitación que te ha mandado Paco y pulsa el botón.</p>`}</div>`;
   }
   const chips = [["songs", "Canciones"], ["artists", "Artistas"], ["albums", "Álbumes"], ["genres", "Géneros"], ["favs", "Favoritas"], ["recent", "Recientes"]]
     .map(([k, l]) => `<button class="pill${S.libFilter === k ? " active" : ""}" data-action="lib-filter" data-k="${k}">${l}</button>`).join("");
@@ -755,10 +756,10 @@ async function checkConvert() {
     try {
       const ctl = new AbortController();
       const t = setTimeout(() => ctl.abort(), 6000);
-      const r = await fetch(base + "/api/status", { cache: "no-store", signal: ctl.signal });
+      const r = await srv(base + "/api/status", { cache: "no-store", signal: ctl.signal });
       clearTimeout(t);
       const d = await r.json();
-      ok = r.ok && !!d.ffmpeg;
+      ok = r.ok && !!d.ffmpeg && (!d.users || (!!d.user && d.active));
     } catch { ok = false; }
   }
   S.convertOk = ok;
@@ -839,12 +840,20 @@ function renderJobs() {
 function renderSettings() {
   return `
   <div class="card">
-    <h3>💻 Tu PC (para YouTube)</h3>
-    <p>Dirección que aparece al abrir Pacofy en el PC. Ejemplo: <i>https://gt2-pro.tu-red.ts.net</i></p>
-    <input id="server-url" type="url" placeholder="https://..." value="${esc(S.settings.serverUrl)}" autocapitalize="off" autocorrect="off">
-    <button class="btn" data-action="save-server">Guardar y probar</button>
-    <p id="server-status" class="hint" style="margin-top:10px"></p>
+    <h3>👤 ${S.settings.user ? esc(S.settings.user) : "Tu usuario"}</h3>
+    <p id="server-status" class="hint"></p>
+    <button class="btn secondary" data-action="paste-invite">Pegar invitación</button>
+    <details style="margin-top:10px"><summary class="hint">Datos de conexión</summary>
+      <label class="field">Dirección del PC
+        <input id="server-url" type="url" placeholder="https://..." value="${esc(S.settings.serverUrl)}" autocapitalize="off" autocorrect="off"></label>
+      <label class="field">Usuario
+        <input id="user-name" value="${esc(S.settings.user || "")}" autocapitalize="words" autocorrect="off"></label>
+      <label class="field">Código
+        <input id="user-code" value="${esc(S.settings.code || "")}" autocapitalize="characters" autocorrect="off"></label>
+      <button class="btn" data-action="save-server">Guardar y probar</button>
+    </details>
   </div>
+  <div id="admin-card"></div>
   <div class="card">
     <h3>📦 Espacio</h3>
     <p id="storage-info">Calculando…</p>
@@ -867,7 +876,7 @@ function renderSettings() {
   <div class="card">
     <button class="btn danger" data-action="wipe">Borrar todo</button>
   </div>
-  <p class="hint" style="text-align:center">Pacofy 2.0</p>`;
+  <p class="hint" style="text-align:center">Pacofy 2.1</p>`;
 }
 
 async function fillStorage() {
@@ -913,7 +922,7 @@ function render() {
       const s2 = $("#lib-search"); s2.focus(); s2.setSelectionRange(pos, pos);
     });
   }
-  if (S.tab === "settings" && !top) fillStorage();
+  if (S.tab === "settings" && !top) { fillStorage(); testServer(); }
 }
 
 function go(tab) {
@@ -1049,6 +1058,111 @@ async function resolveTarget(selectEl) {
 // ---------- YouTube (vía PC) ----------
 function serverBase() { return (S.settings.serverUrl || "").replace(/\/+$/, ""); }
 
+// Todas las peticiones al PC llevan el usuario y su código.
+function srv(url, opts = {}) {
+  const headers = { ...(opts.headers || {}) };
+  if (S.settings.user) headers["X-Pacofy-User"] = encodeURIComponent(S.settings.user);
+  if (S.settings.code) headers["X-Pacofy-Code"] = S.settings.code;
+  return fetch(url, { ...opts, headers });
+}
+
+// ---------- Invitaciones ----------
+function b64url(str) { return btoa(unescape(encodeURIComponent(str))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, ""); }
+function unb64url(s) { return decodeURIComponent(escape(atob(s.replace(/-/g, "+").replace(/_/g, "/")))); }
+function makeInvite(u) { return "pacofy:" + b64url(JSON.stringify({ s: serverBase(), u: u.name, c: u.code })); }
+function parseInvite(text) {
+  const m = /pacofy:([A-Za-z0-9_-]{10,})/.exec(text || "");
+  if (!m) return null;
+  try { const d = JSON.parse(unb64url(m[1])); return d.s && d.u && d.c ? d : null; } catch { return null; }
+}
+
+async function applyInvite(text) {
+  const d = parseInvite(text);
+  if (!d) { toast("Eso no parece una invitación de Pacofy. Copia el mensaje entero de Paco.", 4000); return false; }
+  Object.assign(S.settings, { serverUrl: d.s, user: d.u, code: d.c });
+  await saveSettings();
+  closeSheet();
+  toast(`¡Hola, ${d.u}! Ya estás conectado.`, 3500);
+  render();
+  return true;
+}
+
+async function pasteInvite() {
+  try {
+    const t = await navigator.clipboard.readText();
+    if (t && parseInvite(t)) return applyInvite(t);
+  } catch { /* el iPhone no dejó leer el portapapeles */ }
+  sheet(`<h2>Pegar invitación</h2>
+    <p class="hint">Mantén pulsado en el recuadro, toca <b>Pegar</b> y luego <b>Usar invitación</b>.</p>
+    <textarea id="invite-text" style="min-height:120px"></textarea>
+    <button class="btn" data-action="use-invite">Usar invitación</button>
+    <button class="btn secondary" data-action="close-sheet">Cancelar</button>`);
+}
+
+function inviteText(u) {
+  const app = new URL("./", location.href).href;
+  return `Hola ${u.name}, para usar Pacofy:
+1. Abre este enlace en Safari: ${app}
+2. Toca el botón Compartir y luego «Añadir a pantalla de inicio». Abre Pacofy desde el icono nuevo.
+3. Copia este mensaje entero y en Pacofy toca «Pegar mi invitación».
+
+${makeInvite(u)}`;
+}
+
+// ---------- Panel de Paco (administrador) ----------
+let adminUsers = [];
+async function loadAdmin() {
+  const el = $("#admin-card");
+  if (!el || !S.isAdmin) { if (el) el.innerHTML = ""; return; }
+  try {
+    const r = await srv(serverBase() + "/api/admin/users", { cache: "no-store" });
+    if (!r.ok) throw new Error(r.status);
+    adminUsers = (await r.json()).users;
+  } catch { el.innerHTML = ""; return; }
+  renderAdminCard();
+}
+
+function renderAdminCard() {
+  const el = $("#admin-card");
+  if (!el) return;
+  const when = (t) => t ? new Date(t * 1000).toLocaleString("es-ES", { dateStyle: "short", timeStyle: "short" }) : "nunca";
+  el.innerHTML = `<div class="card">
+    <h3>👥 Usuarios (solo tú lo ves)</h3>
+    <ul class="list">${adminUsers.map((u) => `<li class="row"><div class="text">
+      <div class="t">${esc(u.name)}${u.admin ? " · administrador" : ""}${u.active ? "" : " · <span style='color:var(--danger)'>desactivado</span>"}</div>
+      <div class="s">${u.conversions} convertidas · copia: ${u.backup_songs} canciones · última vez: ${when(u.last_seen)}</div>
+      ${u.admin ? "" : `<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px">
+        <button class="pill" data-action="admin-invite" data-name="${esc(u.name)}">Invitación</button>
+        <button class="pill" data-action="admin-toggle" data-name="${esc(u.name)}">${u.active ? "Desactivar" : "Activar"}</button>
+        <button class="pill" data-action="admin-code" data-name="${esc(u.name)}">Nuevo código</button></div>`}
+      </div></li>`).join("")}</ul>
+    <label class="field">Nuevo usuario <input id="admin-new" placeholder="Nombre (por ejemplo Adriana)" autocapitalize="words"></label>
+    <button class="btn" data-action="admin-add">Crear usuario</button>
+  </div>`;
+}
+
+async function adminPost(path, body) {
+  try {
+    const r = await srv(serverBase() + path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    const d = await r.json();
+    if (!r.ok) { toast(d.error || "No se pudo", 3500); return false; }
+    adminUsers = d.users; renderAdminCard(); return true;
+  } catch { toast("No puedo conectar con el PC", 3000); return false; }
+}
+
+function showInvite(name) {
+  const u = adminUsers.find((x) => x.name === name);
+  if (!u) return;
+  const text = inviteText(u);
+  S.inviteToSend = text;
+  sheet(`<h2>Invitación para ${esc(u.name)}</h2>
+    <p class="hint">Mándale este mensaje (por WhatsApp, por ejemplo). Es personal: no lo compartas con nadie más.</p>
+    <textarea readonly style="min-height:200px;font-size:13px">${esc(text)}</textarea>
+    ${navigator.share ? `<button class="btn" data-action="invite-share">Enviar…</button>` : ""}
+    <button class="btn secondary" data-action="invite-copy">Copiar</button>
+    <button class="btn secondary" data-action="close-sheet">Cerrar</button>`);
+}
+
 async function startYoutube(fromLines, force = false) {
   let lines = fromLines || ($("#yt-input").value || "").split(/\n+/).map((l) => l.trim()).filter(Boolean);
   if (!lines.length) return toast("Escribe al menos un enlace o una canción");
@@ -1075,7 +1189,7 @@ async function startYoutube(fromLines, force = false) {
   for (let i = 0; i < lines.length; i += 100) {
     let res;
     try {
-      const r = await fetch(serverBase() + "/api/jobs", {
+      const r = await srv(serverBase() + "/api/jobs", {
         method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ items: lines.slice(i, i + 100) }),
       });
       res = await r.json();
@@ -1101,7 +1215,7 @@ async function pollJobs() {
     while (S.jobs.some((j) => ["en_cola", "descargando", "convirtiendo"].includes(j.status))) {
       for (const j of S.jobs.filter((j) => ["en_cola", "descargando", "convirtiendo"].includes(j.status))) {
         try {
-          const r = await fetch(`${serverBase()}/api/jobs/${j.id}`);
+          const r = await srv(`${serverBase()}/api/jobs/${j.id}`);
           if (!r.ok) throw new Error();
           const data = await r.json();
           Object.assign(j, { ...data, target: j.target });
@@ -1128,12 +1242,12 @@ async function saveJob(j) {
   j.status = "guardando";
   refreshJobs();
   try {
-    const r = await fetch(`${serverBase()}/api/files/${j.id}.mp3`);
+    const r = await srv(`${serverBase()}/api/files/${j.id}.mp3`);
     if (!r.ok) throw new Error("descarga");
     const blob = new Blob([await r.arrayBuffer()], { type: "audio/mpeg" });
     let cover = null;
     if (j.has_cover) {
-      const c = await fetch(`${serverBase()}/api/files/${j.id}.jpg`).catch(() => null);
+      const c = await srv(`${serverBase()}/api/files/${j.id}.jpg`).catch(() => null);
       if (c?.ok) cover = new Blob([await c.arrayBuffer()], { type: "image/jpeg" });
     }
     const song = {
@@ -1161,17 +1275,23 @@ function refreshJobs() {
 
 async function testServer() {
   const st = $("#server-status");
+  if (!st) return;
   const base = serverBase();
-  if (!base) { st.textContent = ""; return; }
+  if (!base) { st.textContent = "Todavía no estás conectado. Pega la invitación que te ha mandado Paco."; return; }
   st.innerHTML = `<span class="status-dot"></span>Probando…`;
   try {
-    const r = await fetch(base + "/api/status", { cache: "no-store" });
+    const r = await srv(base + "/api/status", { cache: "no-store" });
     const d = await r.json();
-    if (!d.ffmpeg) st.innerHTML = `<span class="status-dot bad"></span>Conectado, pero al PC le falta ffmpeg.`;
-    else st.innerHTML = `<span class="status-dot ok"></span>¡Conectado con tu PC!`;
+    S.isAdmin = !!d.admin;
+    if (d.users && !d.user) st.innerHTML = `<span class="status-dot bad"></span>Usuario o código incorrecto. Contacta con Paco.`;
+    else if (d.users && !d.active) st.innerHTML = `<span class="status-dot bad"></span>Tu usuario está desactivado. Contacta con Paco.`;
+    else if (!d.ffmpeg) st.innerHTML = `<span class="status-dot bad"></span>Conectado, pero al PC le falta ffmpeg.`;
+    else st.innerHTML = `<span class="status-dot ok"></span>Conectado${d.user ? ` como ${esc(d.user)}` : ""}.`;
   } catch {
-    st.innerHTML = `<span class="status-dot bad"></span>No responde. Comprueba que el PC está encendido con Pacofy abierto${location.protocol === "https:" && base.startsWith("http:") ? ", y usa la dirección https" : ""}.`;
+    S.isAdmin = false;
+    st.innerHTML = `<span class="status-dot bad"></span>El PC no responde. Contacta con Paco.`;
   }
+  loadAdmin();
 }
 
 // ---------- Voz ----------
@@ -1219,7 +1339,7 @@ async function backupNow() {
   busy = true;
   try {
     const base = serverBase();
-    const st = await (await fetch(base + "/api/backup", { cache: "no-store" })).json();
+    const st = await (await srv(base + "/api/backup", { cache: "no-store" })).json();
     const haveAudio = new Set(st.audio), haveCovers = new Set(st.covers);
     const songs = songList().filter((x) => !S.memBlobs.has(x.id));
     const todo = songs.filter((x) => !haveAudio.has(x.id) || (x.hasCover && !haveCovers.has(x.id)) || x.backupDirty);
@@ -1230,18 +1350,18 @@ async function backupNow() {
       if (!haveAudio.has(x.id) || x.backupDirty) {
         const blob = await db.getBlob("audio", x.id);
         if (blob) {
-          const r = await fetch(`${base}/api/backup/audio/${x.id}`, { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: blob });
+          const r = await srv(`${base}/api/backup/audio/${x.id}`, { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: blob });
           if (!r.ok) throw new Error("audio");
           if (x.backupDirty) { delete x.backupDirty; await saveSong(x); }
         }
       }
       if (x.hasCover && !haveCovers.has(x.id)) {
         const c = await db.getBlob("covers", x.id);
-        if (c) await fetch(`${base}/api/backup/covers/${x.id}`, { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: c });
+        if (c) await srv(`${base}/api/backup/covers/${x.id}`, { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: c });
       }
     }
     const meta = { app: "pacofy", version: 2, date: new Date().toISOString(), songs, playlists: S.playlists };
-    const r = await fetch(base + "/api/backup/meta", { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: JSON.stringify(meta) });
+    const r = await srv(base + "/api/backup/meta", { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: JSON.stringify(meta) });
     if (!r.ok) throw new Error("meta");
     S.settings.lastBackup = Date.now(); await saveSettings();
     setInfo("backup-info", `Copia hecha ✓ (${songs.length} canciones, ${S.playlists.length} listas). Carpeta del PC: ${st.folder}`);
@@ -1260,7 +1380,7 @@ async function restoreNow() {
   busy = true;
   try {
     const base = serverBase();
-    const st = await (await fetch(base + "/api/backup", { cache: "no-store" })).json();
+    const st = await (await srv(base + "/api/backup", { cache: "no-store" })).json();
     if (!st.meta) { setInfo("backup-info", "No hay ninguna copia en el PC todavía."); return; }
     const haveAudio = new Set(st.audio), haveCovers = new Set(st.covers);
     const missing = st.meta.songs.filter((x) => !S.songs.has(x.id) && haveAudio.has(x.id));
@@ -1268,12 +1388,12 @@ async function restoreNow() {
     for (const x of missing) {
       n++;
       setInfo("backup-info", `Recuperando ${n} de ${missing.length}: ${x.title}…`);
-      const r = await fetch(`${base}/api/backup/audio/${x.id}`);
+      const r = await srv(`${base}/api/backup/audio/${x.id}`);
       if (!r.ok) continue;
       const blob = new Blob([await r.arrayBuffer()], { type: x.mime || "audio/mpeg" });
       let cover = null;
       if (x.hasCover && haveCovers.has(x.id)) {
-        const c = await fetch(`${base}/api/backup/covers/${x.id}`);
+        const c = await srv(`${base}/api/backup/covers/${x.id}`);
         if (c.ok) cover = new Blob([await c.arrayBuffer()], { type: "image/jpeg" });
       }
       const song = { ...x, hasCover: !!cover };
@@ -1312,7 +1432,7 @@ async function normalizeAll() {
       try {
         const blob = await db.getBlob("audio", x.id);
         if (!blob) continue;
-        const r = await fetch(serverBase() + "/api/normalize", { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: blob });
+        const r = await srv(serverBase() + "/api/normalize", { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: blob });
         if (!r.ok) { fail++; continue; }
         const out = new Blob([await r.arrayBuffer()], { type: "audio/mpeg" });
         if (out.size < 1000) { fail++; continue; }
@@ -1522,10 +1642,36 @@ document.addEventListener("click", async (e) => {
     case "yt-force": closeSheet(); startYoutube(S.pendingLines, true); $("#yt-input") && ($("#yt-input").value = ""); break;
     case "mic": dictate(el.dataset.target, el); break;
     case "clear-jobs": S.jobs = S.jobs.filter((j) => !["listo", "error", "repetida"].includes(j.status)); refreshJobs(); break;
+    case "paste-invite": pasteInvite(); break;
+    case "use-invite": applyInvite($("#invite-text").value); break;
+    case "go-add": S.tab = "add"; render(); break;
+    case "admin-add": {
+      const name = $("#admin-new").value.trim();
+      if (!name) { toast("Escribe el nombre"); break; }
+      if (await adminPost("/api/admin/users", { name })) showInvite(adminUsers.find((u) => u.name.toLowerCase() === name.toLowerCase())?.name);
+      break;
+    }
+    case "admin-invite": showInvite(el.dataset.name); break;
+    case "admin-toggle": {
+      const u = adminUsers.find((x) => x.name === el.dataset.name);
+      if (u && (u.active ? confirm(`¿Desactivar a ${u.name}? No podrá bajar canciones hasta que lo actives.`) : true)) adminPost(`/api/admin/users/${encodeURIComponent(u.name)}`, { active: !u.active });
+      break;
+    }
+    case "admin-code": {
+      const n = el.dataset.name;
+      if (confirm(`¿Crear un código nuevo para ${n}? El anterior dejará de funcionar y tendrás que mandarle otra invitación.`)
+        && await adminPost(`/api/admin/users/${encodeURIComponent(n)}`, { new_code: true })) showInvite(n);
+      break;
+    }
+    case "invite-share": navigator.share({ text: S.inviteToSend }).catch(() => {}); break;
+    case "invite-copy": navigator.clipboard.writeText(S.inviteToSend).then(() => toast("Copiada"), () => toast("No se pudo copiar")); break;
     case "save-server": {
       let v = $("#server-url").value.trim();
       if (v && !/^https?:\/\//i.test(v)) v = "https://" + v;
-      S.settings.serverUrl = v.replace(/\/+$/, ""); await saveSettings();
+      S.settings.serverUrl = v.replace(/\/+$/, "");
+      S.settings.user = $("#user-name").value.trim();
+      S.settings.code = $("#user-code").value.trim().toUpperCase();
+      await saveSettings();
       $("#server-url").value = S.settings.serverUrl;
       testServer(); break;
     }

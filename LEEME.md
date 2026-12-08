@@ -51,8 +51,22 @@ El coche **no** muestra letras: eso lo hace solo Pacofy en el iPhone.
    - Te mostrará una dirección tipo `https://gt2-pro.algo.ts.net`. Cópiala.
 5. En Pacofy (iPhone) › **Ajustes** › pega esa dirección › **Guardar y probar**. Debe salir "¡Conectado con tu PC!".
 
+### Usuarios (Paco es el administrador)
+Cada persona usa Pacofy en su propio iPhone: sus canciones y listas no se mezclan con las de nadie.
+Todos convierten con el PC de Paco, con su nombre y un código personal.
+
+- La primera vez que arranca el servidor crea **server/usuarios.json** y muestra en la ventana el **código de administrador de Paco**.
+  Paco lo pone una vez en Pacofy › **Ajustes › Datos de conexión** (Usuario: Paco, Código: el de la ventana) › **Guardar y probar**.
+- Para que los demás lleguen al PC sin instalar nada, en "Símbolo del sistema" del PC: `tailscale funnel --bg 8765`
+  (la primera vez te puede pedir que actives Funnel en una página web: acepta). La dirección es la misma de siempre.
+- En **Ajustes › Usuarios** Paco crea cada usuario y le manda su **invitación** (por WhatsApp). Esa persona abre el enlace en Safari,
+  añade Pacofy a la pantalla de inicio, copia el mensaje y en Pacofy toca **Pegar mi invitación**.
+- Paco puede **desactivar** a alguien (le saldrá el botón rojo «Contacta con Paco») o darle un **código nuevo**.
+- Cada uno tiene su copia de seguridad en **server/copia/<Nombre>** (la de Paco sigue en server/copia).
+- **No borres server/usuarios.json** ni lo compartas: tiene los códigos.
+
 ### Usarlo
-Pestaña **Añadir** › **Desde YouTube**: pega enlaces o escribe canciones, una por línea:
+Pestaña **Añadir**: pega enlaces o escribe canciones, una por línea:
 
 ```
 https://youtu.be/xxxxxxxx

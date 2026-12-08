@@ -7,7 +7,9 @@ Hace dos cosas:
 Uso:  python pacofy_server.py   (o doble clic en iniciar.bat)
 """
 
+import hmac
 import json
+import secrets
 import mimetypes
 import os
 import re
@@ -21,7 +23,7 @@ import uuid
 from http import HTTPStatus
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlencode, urlparse
+from urllib.parse import unquote, urlencode, urlparse
 from urllib.request import Request, urlopen
 
 try:
@@ -47,6 +49,55 @@ BACKUP_DIR = Path(os.environ.get("PACOFY_COPIA", str(BASE / "copia")))
 SONG_ID = r"[A-Za-z0-9-]{1,64}"
 NORM_SEM = threading.Semaphore(2)
 LOUDNORM = "loudnorm=I=-14:TP=-1.5:LRA=11"  # mismo volumen para todas las canciones
+
+USERS_FILE = Path(os.environ.get("PACOFY_USUARIOS", str(BASE / "usuarios.json")))
+USERS_LOCK = threading.Lock()
+NAME_RE = re.compile(r"^[A-Za-zÁÉÍÓÚÜÑáéíóúüñ][A-Za-zÁÉÍÓÚÜÑáéíóúüñ0-9 ]{0,29}$")
+RESERVED = {"audio", "covers", "usuarios"}
+ADMIN_NAME = "Paco"
+
+
+def new_code():
+    abc = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"  # sin letras que se confundan (O/0, I/1)
+    return "".join(secrets.choice(abc) for _ in range(10))
+
+
+def load_users():
+    if USERS_FILE.exists():
+        try:
+            return json.loads(USERS_FILE.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            print("! No se pudo leer", USERS_FILE)
+            raise
+    users = {ADMIN_NAME: {"code": new_code(), "admin": True, "active": True, "created": time.time(),
+                          "conversions": 0, "last_seen": 0}}
+    save_users(users)
+    return users
+
+
+def save_users(users):
+    tmp = USERS_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(users, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(USERS_FILE)
+
+
+USERS = load_users()
+
+
+def find_user(name):
+    for k in USERS:
+        if k.lower() == (name or "").strip().lower():
+            return k
+    return None
+
+
+def user_backup_dir(name):
+    """Paco (el administrador) usa la carpeta de siempre; cada usuario, su subcarpeta."""
+    d = BACKUP_DIR if USERS.get(name, {}).get("admin") else BACKUP_DIR / name
+    (d / "audio").mkdir(parents=True, exist_ok=True)
+    (d / "covers").mkdir(parents=True, exist_ok=True)
+    return d
+
 
 mimetypes.add_type("application/manifest+json", ".webmanifest")
 mimetypes.add_type("text/javascript", ".js")
@@ -174,10 +225,11 @@ def normalize_file(src, dst):
     return subprocess.run(cmd, check=False).returncode == 0 and Path(dst).exists()
 
 
-def new_job(kind, value, title_hint=None):
+def new_job(kind, value, owner, title_hint=None):
     job_id = uuid.uuid4().hex[:12]
     job = {
         "id": job_id,
+        "owner": owner,
         "kind": kind,  # "url" o "search"
         "input": value,
         "status": "en_cola",  # en_cola, descargando, convirtiendo, listo, error
@@ -316,7 +368,7 @@ class Handler(SimpleHTTPRequestHandler):
 
     def end_headers(self):
         self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Pacofy-User, X-Pacofy-Code")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
         if self.path.endswith(("sw.js", ".html", "/")) or self.path.startswith("/api/"):
             self.send_header("Cache-Control", "no-cache")
@@ -329,6 +381,47 @@ class Handler(SimpleHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+    def current_user(self):
+        """Devuelve el nombre del usuario si su código es correcto (y no está desactivado)."""
+        name = find_user(unquote(self.headers.get("X-Pacofy-User", "")))
+        code = self.headers.get("X-Pacofy-Code", "").strip().upper()
+        if not name or not code or not hmac.compare_digest(USERS[name]["code"], code):
+            if self.headers.get("X-Pacofy-Code"):
+                time.sleep(1)  # frena a quien intente adivinar códigos
+            return None
+        with USERS_LOCK:
+            USERS[name]["last_seen"] = time.time()
+        return name
+
+    def require_user(self):
+        name = self.current_user()
+        if not name:
+            self.send_json({"error": "Usuario o código incorrecto. Contacta con Paco."}, 401)
+            return None
+        if not USERS[name].get("active", True):
+            self.send_json({"error": "Usuario desactivado. Contacta con Paco."}, 403)
+            return None
+        return name
+
+    def read_json(self, limit=200_000):
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if length > limit:
+                return None
+            return json.loads(self.rfile.read(length) or b"{}")
+        except (ValueError, json.JSONDecodeError):
+            return None
+
+    def admin_users(self):
+        out = []
+        for n, u in USERS.items():
+            d = BACKUP_DIR if u.get("admin") else BACKUP_DIR / n
+            songs = len([f for f in (d / "audio").iterdir() if not f.name.endswith(".part")]) if (d / "audio").exists() else 0
+            out.append({"name": n, "code": u["code"], "admin": bool(u.get("admin")), "active": u.get("active", True),
+                        "conversions": u.get("conversions", 0), "last_seen": u.get("last_seen", 0),
+                        "backup_songs": songs, "folder": str(d)})
+        return out
 
     def read_body_to(self, dest, limit=2_000_000_000):
         length = int(self.headers.get("Content-Length", "0"))
@@ -365,53 +458,101 @@ class Handler(SimpleHTTPRequestHandler):
     def do_GET(self):
         path = urlparse(self.path).path
         if path == "/api/status":
+            name = self.current_user()
             return self.send_json({"ok": True, "ytdlp": yt_dlp is not None, "ffmpeg": ffmpeg_available(),
-                                   "version": yt_dlp.version.__version__ if yt_dlp else None, "mutagen": ID3 is not None})
-        if path == "/api/backup":
-            meta_f = BACKUP_DIR / "pacofy.json"
-            meta = json.loads(meta_f.read_text(encoding="utf-8")) if meta_f.exists() else None
-            return self.send_json({
-                "meta": meta,
-                "audio": [f.name for f in (BACKUP_DIR / "audio").iterdir() if not f.name.endswith(".part")],
-                "covers": [f.name for f in (BACKUP_DIR / "covers").iterdir() if not f.name.endswith(".part")],
-                "folder": str(BACKUP_DIR),
-            })
-        m = re.fullmatch(rf"/api/backup/(audio|covers)/({SONG_ID})", path)
-        if m:
-            f = BACKUP_DIR / m.group(1) / m.group(2)
-            if not f.exists():
-                return self.send_json({"error": "No existe"}, 404)
-            return self.send_file(f, "application/octet-stream")
-        m = re.fullmatch(r"/api/jobs/([0-9a-f]{12})", path)
-        if m:
-            job = JOBS.get(m.group(1))
-            return self.send_json(job) if job else self.send_json({"error": "No existe"}, 404)
-        m = re.fullmatch(r"/api/files/([0-9a-f]{12})\.(mp3|jpg)", path)
-        if m:
-            f = DATA_DIR / f"{m.group(1)}.{m.group(2)}"
-            if not f.exists():
-                return self.send_json({"error": "No existe"}, 404)
-            data = f.read_bytes()
-            self.send_response(200)
-            self.send_header("Content-Type", "audio/mpeg" if m.group(2) == "mp3" else "image/jpeg")
-            self.send_header("Content-Length", str(len(data)))
-            self.end_headers()
-            self.wfile.write(data)
-            return
+                                   "version": yt_dlp.version.__version__ if yt_dlp else None, "mutagen": ID3 is not None,
+                                   "users": True, "user": name, "active": bool(name and USERS[name].get("active", True)),
+                                   "admin": bool(name and USERS[name].get("admin"))})
+        if path.startswith("/api/"):
+            user = self.require_user()
+            if not user:
+                return
+            if path == "/api/admin/users":
+                if not USERS[user].get("admin"):
+                    return self.send_json({"error": "Solo Paco"}, 403)
+                return self.send_json({"users": self.admin_users()})
+            bdir = user_backup_dir(user)
+            if path == "/api/backup":
+                meta_f = bdir / "pacofy.json"
+                meta = json.loads(meta_f.read_text(encoding="utf-8")) if meta_f.exists() else None
+                return self.send_json({
+                    "meta": meta,
+                    "audio": [f.name for f in (bdir / "audio").iterdir() if not f.name.endswith(".part")],
+                    "covers": [f.name for f in (bdir / "covers").iterdir() if not f.name.endswith(".part")],
+                    "folder": str(bdir),
+                })
+            m = re.fullmatch(rf"/api/backup/(audio|covers)/({SONG_ID})", path)
+            if m:
+                f = bdir / m.group(1) / m.group(2)
+                if not f.exists():
+                    return self.send_json({"error": "No existe"}, 404)
+                return self.send_file(f, "application/octet-stream")
+            m = re.fullmatch(r"/api/jobs/([0-9a-f]{12})", path)
+            if m:
+                job = JOBS.get(m.group(1))
+                if not job or job.get("owner") != user:
+                    return self.send_json({"error": "No existe"}, 404)
+                return self.send_json(job)
+            m = re.fullmatch(r"/api/files/([0-9a-f]{12})\.(mp3|jpg)", path)
+            if m:
+                job = JOBS.get(m.group(1))
+                f = DATA_DIR / f"{m.group(1)}.{m.group(2)}"
+                if not job or job.get("owner") != user or not f.exists():
+                    return self.send_json({"error": "No existe"}, 404)
+                return self.send_file(f, "audio/mpeg" if m.group(2) == "mp3" else "image/jpeg")
+            return self.send_json({"error": "No existe"}, 404)
+        # Solo se sirve la app: nunca la carpeta del servidor (copias, usuarios...) ni archivos ocultos.
+        parts = [p for p in unquote(path).replace("\\", "/").split("/") if p]
+        if parts and (parts[0].lower() == "server" or any(p.startswith(".") for p in parts)):
+            return self.send_json({"error": "No existe"}, 404)
         return super().do_GET()
 
     def do_POST(self):
         path = urlparse(self.path).path
+        user = self.require_user()
+        if not user:
+            return
+        if path.startswith("/api/admin/"):
+            if not USERS[user].get("admin"):
+                return self.send_json({"error": "Solo Paco"}, 403)
+            body = self.read_json()
+            if body is None:
+                return self.send_json({"error": "Petición no válida"}, 400)
+            if path == "/api/admin/users":
+                name = str(body.get("name", "")).strip()
+                name = name[:1].upper() + name[1:]
+                if not NAME_RE.match(name) or name.lower() in RESERVED:
+                    return self.send_json({"error": "Nombre no válido (solo letras, números y espacios)"}, 400)
+                if find_user(name):
+                    return self.send_json({"error": "Ya existe ese usuario"}, 400)
+                with USERS_LOCK:
+                    USERS[name] = {"code": new_code(), "admin": False, "active": True, "created": time.time(),
+                                   "conversions": 0, "last_seen": 0}
+                    save_users(USERS)
+                print(f"  Nuevo usuario: {name}")
+                return self.send_json({"users": self.admin_users()})
+            m = re.fullmatch(r"/api/admin/users/([^/]+)", path)
+            name = find_user(unquote(m.group(1))) if m else None
+            if not name:
+                return self.send_json({"error": "No existe"}, 404)
+            with USERS_LOCK:
+                if "active" in body and not USERS[name].get("admin"):
+                    USERS[name]["active"] = bool(body["active"])
+                if body.get("new_code"):
+                    USERS[name]["code"] = new_code()
+                save_users(USERS)
+            return self.send_json({"users": self.admin_users()})
+        bdir = user_backup_dir(user)
         m = re.fullmatch(rf"/api/backup/(audio|covers)/({SONG_ID})", path)
         if m:
-            ok = self.read_body_to(BACKUP_DIR / m.group(1) / m.group(2))
+            ok = self.read_body_to(bdir / m.group(1) / m.group(2))
             return self.send_json({"ok": ok}, 200 if ok else 400)
         if path == "/api/backup/meta":
-            dest = BACKUP_DIR / "pacofy.json"
+            dest = bdir / "pacofy.json"
             if not self.read_body_to(dest, 50_000_000):
                 return self.send_json({"error": "Copia vacía"}, 400)
             stamp = time.strftime("%Y%m%d")
-            shutil.copy(dest, BACKUP_DIR / f"pacofy-{stamp}.json")  # una copia de las listas por día
+            shutil.copy(dest, bdir / f"pacofy-{stamp}.json")  # una copia de las listas por día
             return self.send_json({"ok": True})
         if path == "/api/normalize":
             src = DATA_DIR / f"norm_{uuid.uuid4().hex[:12]}.in"
@@ -429,12 +570,8 @@ class Handler(SimpleHTTPRequestHandler):
                 dst.unlink(missing_ok=True)
         if path != "/api/jobs":
             return self.send_json({"error": "No existe"}, 404)
-        try:
-            length = int(self.headers.get("Content-Length", "0"))
-            if length > 200_000:
-                return self.send_json({"error": "Demasiado grande"}, 413)
-            payload = json.loads(self.rfile.read(length) or b"{}")
-        except (ValueError, json.JSONDecodeError):
+        payload = self.read_json()
+        if payload is None:
             return self.send_json({"error": "Petición no válida"}, 400)
         items = payload.get("items") or []
         if not isinstance(items, list) or not items or len(items) > 200:
@@ -448,9 +585,12 @@ class Handler(SimpleHTTPRequestHandler):
                 if not YOUTUBE_RE.match(text):
                     jobs.append({"input": text, "status": "error", "error": "Solo acepto enlaces de YouTube"})
                     continue
-                jobs.append(new_job("url", text))
+                jobs.append(new_job("url", text, user))
             else:
-                jobs.append(new_job("search", text[:200]))
+                jobs.append(new_job("search", text[:200], user))
+        with USERS_LOCK:
+            USERS[user]["conversions"] = USERS[user].get("conversions", 0) + len(jobs)
+            save_users(USERS)
         return self.send_json({"jobs": jobs})
 
 
@@ -466,6 +606,10 @@ def main():
     print("  ffmpeg:", "OK" if ffmpeg_available() else "NO ENCONTRADO (instálalo, mira LEEME)")
     print(f"  App en:  http://localhost:{PORT}")
     print(f"  Copias de seguridad en: {BACKUP_DIR}")
+    print(f"  Usuarios: {', '.join(USERS)}")
+    adm = next((n for n, u in USERS.items() if u.get("admin")), None)
+    if adm:
+        print(f"  Código de administrador ({adm}): {USERS[adm]['code']}")
     print("  Deja esta ventana abierta mientras conviertes.")
     print("=" * 52)
     threading.Thread(target=cleanup_loop, daemon=True).start()
