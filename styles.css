@@ -171,3 +171,5 @@ label.field input, label.field select { margin-top: 6px; }
 .heart.on { color: var(--accent); }
 .cover.auto { color: #fff; font-size: 44px; }
 .cover.auto::before { content: none; }
+.btn.ok { background: var(--accent); color: #000; }
+.btn.bad, .btn.bad:disabled { background: var(--danger); color: #fff; opacity: 1; }

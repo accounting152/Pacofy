@@ -727,32 +727,101 @@ function playlistOptions(selected) {
 }
 
 function renderAdd() {
-  const server = S.settings.serverUrl;
+  setTimeout(checkConvert, 0);
   return `
   <div class="card">
-    <h3>📁 Canciones (Archivos y TDownloader)</h3>
-    <p>Se abre directamente la app Archivos. Toca <b>Explorar</b> (abajo), entra en <b>En mi iPhone</b> y busca la carpeta <b>TDownloader</b> (o donde tengas la música). Toca <b>Seleccionar</b> arriba para coger varias a la vez y luego <b>Abrir</b>.</p>
-    <label class="field">Añadir también a la lista
-      <select id="import-target">${playlistOptions(S.settings.targetPlaylist)}</select></label>
-    <button class="btn" data-action="import" data-kind="audio">Elegir canciones</button>
-    <button class="btn secondary" data-action="import" data-kind="video">Elegir vídeos (Fototeca o Archivos)</button>
-    <button class="btn secondary" data-action="import" data-kind="any">Ver todas las carpetas y archivos</button>
-    <p class="hint" style="margin-top:10px">Si en el selector no aparece alguna carpeta (por ejemplo la del PC), usa «Ver todas las carpetas y archivos»: muestra todo sin filtrar y Pacofy se queda solo con el audio y el vídeo.</p>
-  </div>
-  <div class="card">
     <h3>▶️ Desde YouTube</h3>
-    <p>Pega enlaces de YouTube o escribe nombres de canciones, <b>una por línea</b> (por ejemplo: <i>Rosalía - Despechá</i>). Se buscan, se convierten a mp3 en tu PC y se guardan aquí.</p>
-    ${server ? "" : `<p style="color:var(--danger)">Primero conecta tu PC en Ajustes.</p>`}
+    <p>Pega enlaces de YouTube o escribe nombres de canciones, <b>una por línea</b> (por ejemplo: <i>Rosalía - Despechá</i>). Se buscan, se convierten a mp3 y se guardan aquí. Puedes poner todas las que quieras.</p>
     <div style="position:relative">
-      <textarea id="yt-input" placeholder="https://youtu.be/...&#10;Estopa - La raja de tu falda&#10;Melendi - Caminando por la vida" style="padding-right:56px"></textarea>
+      <textarea id="yt-input" placeholder="https://youtu.be/...&#10;Estopa - La raja de tu falda&#10;Melendi - Caminando por la vida" style="padding-right:56px;min-height:160px"></textarea>
       <button class="icon-btn mic" data-action="mic" data-target="yt-input" aria-label="Dictar" style="position:absolute;right:4px;top:4px">🎤</button>
     </div>
-    <p class="hint">Pulsa 🎤 y di el nombre de la canción. Se añade como una línea nueva. Puedes poner hasta 10 de golpe.</p>
+    <p class="hint">Pulsa 🎤 y di el nombre de la canción, o sube fotos o capturas con la lista de canciones y Pacofy las lee.</p>
+    <button class="btn secondary" data-action="ocr-photos">📷 Leer canciones de fotos</button>
+    <input type="file" id="ocr-input" accept="image/*" multiple hidden>
+    <p class="hint" id="ocr-info"></p>
     <label class="field">Añadir a la lista
       <select id="yt-target">${playlistOptions(S.settings.targetPlaylist)}</select></label>
-    <button class="btn" data-action="yt-go" ${server ? "" : "disabled"}>Buscar y convertir</button>
+    <button class="btn ${S.convertOk === false ? "bad" : S.convertOk ? "ok" : ""}" id="yt-go" data-action="yt-go" ${S.convertOk === false ? "disabled" : ""}>${S.convertOk === false ? "Contacta con Paco" : "Buscar y convertir"}</button>
     <div id="jobs">${renderJobs()}</div>
   </div>`;
+}
+
+// Comprueba si el PC puede convertir canciones: botón verde si sí, rojo si no.
+async function checkConvert() {
+  const base = serverBase();
+  let ok = false;
+  if (base) {
+    try {
+      const ctl = new AbortController();
+      const t = setTimeout(() => ctl.abort(), 6000);
+      const r = await fetch(base + "/api/status", { cache: "no-store", signal: ctl.signal });
+      clearTimeout(t);
+      const d = await r.json();
+      ok = r.ok && !!d.ffmpeg;
+    } catch { ok = false; }
+  }
+  S.convertOk = ok;
+  const btn = $("#yt-go");
+  if (!btn) return;
+  btn.classList.toggle("ok", ok);
+  btn.classList.toggle("bad", !ok);
+  btn.disabled = !ok;
+  btn.textContent = ok ? "Buscar y convertir" : "Contacta con Paco";
+}
+setInterval(() => { if (S.tab === "add" && document.visibilityState === "visible") checkConvert(); }, 15000);
+document.addEventListener("visibilitychange", () => { if (S.tab === "add" && document.visibilityState === "visible") checkConvert(); });
+
+// ---------- Leer canciones de fotos ----------
+let ocrWorker = null;
+function loadScript(src) {
+  return new Promise((resolve, reject) => {
+    const el = document.createElement("script");
+    el.src = src; el.onload = resolve; el.onerror = () => reject(new Error("No se pudo cargar el lector"));
+    document.head.appendChild(el);
+  });
+}
+
+function cleanOcrLines(text) {
+  const out = [];
+  for (let l of text.split(/\n+/)) {
+    l = l.replace(/[|•·●▶►✓✔♥❤…]+/g, " ").replace(/^\s*\d{1,3}[.)\-]?\s+/, "").replace(/\s+\d{1,2}:\d{2}\s*$/, "")
+      .replace(/\s{2,}/g, " ").trim();
+    if (l.length < 3 || !/[a-záéíóúñü]{2}/i.test(l)) continue;
+    if (/^\d{1,2}:\d{2}$/.test(l)) continue;
+    if (!out.some((x) => x.toLowerCase() === l.toLowerCase())) out.push(l);
+  }
+  return out;
+}
+
+async function ocrPhotos(files) {
+  const info = $("#ocr-info");
+  const say = (m) => { if (info) info.textContent = m; };
+  try {
+    if (!ocrWorker) {
+      say("Preparando el lector de fotos (la primera vez tarda un poco)…");
+      const base = new URL("ocr/", location.href).href;
+      if (!window.Tesseract) await loadScript(base + "tesseract.min.js");
+      ocrWorker = await window.Tesseract.createWorker(["spa", "eng"], 1, {
+        workerPath: base + "worker.min.js", corePath: base, langPath: base, gzip: true,
+      });
+    }
+    const found = [];
+    let i = 0;
+    for (const f of files) {
+      i++;
+      say(`Leyendo foto ${i} de ${files.length}…`);
+      const { data } = await ocrWorker.recognize(f);
+      found.push(...cleanOcrLines(data.text || ""));
+    }
+    const ta = $("#yt-input");
+    if (!found.length) { say("No he encontrado texto en las fotos. Prueba con una foto más nítida."); return; }
+    if (ta) ta.value = (ta.value.trim() ? ta.value.trim() + "\n" : "") + found.join("\n");
+    say(`He leído ${found.length} líneas. Revisa la lista, borra lo que no sea una canción y pulsa «Buscar y convertir».`);
+  } catch (e) {
+    console.warn(e);
+    say("No he podido leer las fotos. Comprueba que tienes internet e inténtalo otra vez.");
+  }
 }
 
 function renderJobs() {
@@ -798,7 +867,7 @@ function renderSettings() {
   <div class="card">
     <button class="btn danger" data-action="wipe">Borrar todo</button>
   </div>
-  <p class="hint" style="text-align:center">Pacofy 1.9</p>`;
+  <p class="hint" style="text-align:center">Pacofy 2.0</p>`;
 }
 
 async function fillStorage() {
@@ -1002,18 +1071,22 @@ async function startYoutube(fromLines, force = false) {
   }
   const target = await resolveTarget($("#yt-target"));
   if (target === null) return;
-  let res;
-  try {
-    const r = await fetch(serverBase() + "/api/jobs", {
-      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ items: lines }),
-    });
-    res = await r.json();
-    if (!r.ok) throw new Error(res.error || r.status);
-  } catch (e) {
-    return toast("No puedo conectar con el PC. ¿Está encendido y Pacofy abierto?", 4000);
-  }
-  for (const j of res.jobs) {
-    S.jobs.unshift({ ...j, target, input: j.input, force });
+  // Se envían por tandas, así no hay límite de canciones.
+  for (let i = 0; i < lines.length; i += 100) {
+    let res;
+    try {
+      const r = await fetch(serverBase() + "/api/jobs", {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ items: lines.slice(i, i + 100) }),
+      });
+      res = await r.json();
+      if (!r.ok) throw new Error(res.error || r.status);
+    } catch (e) {
+      checkConvert();
+      if (!i) return toast("No se pueden bajar canciones ahora. Contacta con Paco.", 4000);
+      toast("Se cortó la conexión con el PC a mitad. Contacta con Paco.", 4000);
+      break;
+    }
+    for (const j of res.jobs) S.jobs.unshift({ ...j, target, input: j.input, force });
   }
   if (!fromLines) $("#yt-input").value = "";
   render();
@@ -1444,6 +1517,7 @@ document.addEventListener("click", async (e) => {
     }
     case "q-jump": P.index = Number(el.dataset.i); closeSheet(); loadCurrent(true); break;
     case "yt-go": startYoutube(); break;
+    case "ocr-photos": $("#ocr-input").click(); break;
     case "yt-skip-dups": closeSheet(); startYoutube(S.pendingLines.filter((l) => !S.pendingDups.has(l)), true); $("#yt-input") && ($("#yt-input").value = ""); break;
     case "yt-force": closeSheet(); startYoutube(S.pendingLines, true); $("#yt-input") && ($("#yt-input").value = ""); break;
     case "mic": dictate(el.dataset.target, el); break;
@@ -1585,3 +1659,11 @@ audio.addEventListener("error", () => {
     navigator.serviceWorker.register("sw.js").catch((e) => console.warn("SW", e));
   }
 })();
+
+document.addEventListener("change", (e) => {
+  if (e.target.id === "ocr-input" && e.target.files?.length) {
+    const files = [...e.target.files];
+    e.target.value = "";
+    ocrPhotos(files);
+  }
+});
