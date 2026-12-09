@@ -249,6 +249,48 @@ def new_job(kind, value, owner, title_hint=None):
     return job
 
 
+LIVE_WORDS = re.compile(
+    r"\b(live|en directo|directo|en vivo|vivo|concierto|concert|in concert|tour|gira|festival|unplugged|"
+    r"full show|show completo|mtv|session|sessions|acústico|acustico|acoustic|karaoke|cover|instrumental|"
+    r"reaction|reacción|8d|slowed|sped up|remix|bootleg|rehearsal|ensayo|medley|tribute|tributo)\b", re.I)
+GOOD_WORDS = re.compile(r"official (audio|video|music video)|vídeo oficial|video oficial|audio oficial|remaster", re.I)
+
+
+def pick_studio(query):
+    """Busca en YouTube y elige la versión de estudio u oficial: nada de directos ni conciertos
+    (salvo que se pida expresamente, p. ej. «Estopa - La raja de tu falda en directo»)."""
+    want_live = bool(LIVE_WORDS.search(query))
+    try:
+        with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, "extract_flat": True, "noplaylist": True}) as ydl:
+            res = ydl.extract_info(f"ytsearch10:{query}", download=False) or {}
+    except Exception:
+        return f"ytsearch1:{query}"
+    best, best_score = None, None
+    for i, e in enumerate([e for e in res.get("entries") or [] if e and e.get("id")]):
+        title = e.get("title") or ""
+        channel = e.get("channel") or e.get("uploader") or ""
+        dur = e.get("duration") or 0
+        live = bool(LIVE_WORDS.search(title)) or e.get("live_status") in ("is_live", "was_live", "post_live")
+        if not want_live and live:
+            continue
+        if dur and (dur > 600 or dur < 60):  # ni conciertos enteros ni trocitos
+            continue
+        score = -i  # en igualdad, lo que YouTube pone primero
+        if want_live and live:
+            score += 10
+        if channel.endswith(" - Topic"):
+            score += 6  # audio de estudio subido por la discográfica
+        if GOOD_WORDS.search(title):
+            score += 4
+        if "vevo" in channel.lower():
+            score += 3
+        if best_score is None or score > best_score:
+            best, best_score = e, score
+    if not best:
+        return f"ytsearch1:{query}"
+    return f"https://www.youtube.com/watch?v={best['id']}"
+
+
 def update(job_id, **kw):
     with JOBS_LOCK:
         JOBS[job_id].update(kw)
@@ -262,7 +304,7 @@ def run_job(job_id):
                 raise RuntimeError("Falta yt-dlp en el PC. Ejecuta iniciar.bat otra vez.")
             if not ffmpeg_available():
                 raise RuntimeError("Falta ffmpeg en el PC (mira las instrucciones).")
-            target = job["input"] if job["kind"] == "url" else f"ytsearch1:{job['input']}"
+            target = job["input"] if job["kind"] == "url" else pick_studio(job["input"])
             out_tmpl = str(DATA_DIR / f"{job_id}.%(ext)s")
 
             def hook(d):
