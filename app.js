@@ -258,7 +258,7 @@ async function retrySource(id, t) {
 }
 
 async function safePlay(id, retried = false) {
-  P.userPaused = false;
+  P.userPaused = false; P.interrupted = false;
   stopResume();
   try {
     await audio.play();
@@ -379,42 +379,51 @@ async function updateMediaSession() {
 }
 
 // ---------- Llamadas y otras interrupciones ----------
-// Si la música se para sin que tú la pares (una llamada, Siri, un aviso...),
-// Pacofy la vuelve a poner sola en cuanto el iPhone lo permite.
-function userPause() { P.userPaused = true; stopResume(); audio.pause(); }
+// Si la música se para sin que tú la pares (una llamada, Siri...), Pacofy NO intenta
+// ponerla mientras dura la llamada. Solo la vuelve a poner cuando el iPhone avisa de que
+// la interrupción ha terminado (navigator.audioSession, iOS 17 o posterior).
+function userPause() { P.userPaused = true; P.interrupted = false; stopResume(); audio.pause(); }
 
 function stopResume() { clearInterval(P.resumeTimer); P.resumeTimer = null; }
 
-function tryResume() {
-  if (P.userPaused || !audio.paused || !current() || !audio.getAttribute("src")) { if (!audio.paused) stopResume(); return; }
-  if (Date.now() > (P.resumeUntil || 0)) { stopResume(); return; }
-  audio.play().then(() => { stopResume(); setupMediaSession(); updateMediaSession(); }).catch(() => { /* aún en la llamada */ });
+const AS = navigator.audioSession;
+function sessionInterrupted() { try { return AS?.state === "interrupted"; } catch { return false; } }
+
+function checkResume() {
+  if (!P.interrupted || P.userPaused || !audio.paused || !current()) { stopResume(); return; }
+  if (sessionInterrupted()) { P.sawInterruption = true; return; } // la llamada sigue
+  if (!P.sawInterruption) return; // no sabemos si ha terminado: mejor no sonar encima
+  if (Date.now() > P.resumeUntil) { stopResume(); P.interrupted = false; return; }
+  stopResume();
+  setTimeout(() => {
+    if (!P.interrupted || P.userPaused || sessionInterrupted()) { if (P.interrupted) startWatch(); return; }
+    P.interrupted = false; P.sawInterruption = false;
+    audio.play().then(() => { setupMediaSession(); updateMediaSession(); }).catch(() => { P.interrupted = true; startWatch(); });
+  }, 1500); // un momento de margen al colgar
 }
 
-function startResume() {
-  if (P.userPaused || !current()) return;
-  P.resumeUntil = Date.now() + 30 * 60 * 1000; // hasta 30 minutos de llamada
-  if (!P.resumeTimer) P.resumeTimer = setInterval(tryResume, 1500);
+function startWatch() {
+  if (!AS || P.resumeTimer) return;
+  P.resumeTimer = setInterval(checkResume, 1000);
 }
 
 audio.addEventListener("pause", () => {
   if ("mediaSession" in navigator) navigator.mediaSession.playbackState = "paused";
-  if (!P.userPaused && !audio.ended && !P.advancing) startResume();
+  if (P.userPaused || audio.ended || P.advancing || !current()) return;
+  P.interrupted = true;
+  P.sawInterruption = sessionInterrupted();
+  P.resumeUntil = Date.now() + 60 * 60 * 1000;
+  startWatch();
 });
 audio.addEventListener("playing", () => {
   if ("mediaSession" in navigator) navigator.mediaSession.playbackState = "playing";
-  stopResume();
+  P.interrupted = false; stopResume();
 });
-for (const ev of ["visibilitychange", "focus", "pageshow"]) {
-  (ev === "visibilitychange" ? document : window).addEventListener(ev, () => { if (P.resumeTimer) tryResume(); });
-}
 try {
-  if (navigator.audioSession) {
-    navigator.audioSession.addEventListener?.("statechange", () => {
-      if (navigator.audioSession.state === "interrupted") startResume();
-      else if (navigator.audioSession.state === "active" || navigator.audioSession.state === "inactive") tryResume();
-    });
-  }
+  AS?.addEventListener?.("statechange", () => {
+    if (sessionInterrupted()) { P.sawInterruption = true; startWatch(); }
+    else checkResume();
+  });
 } catch { /* no disponible */ }
 
 function setupMediaSession() {
@@ -917,7 +926,7 @@ function renderSettings() {
   <div class="card">
     <button class="btn danger" data-action="wipe">Borrar todo</button>
   </div>
-  <p class="hint" style="text-align:center">Pacofy 2.2</p>`;
+  <p class="hint" style="text-align:center">Pacofy 2.3</p>`;
 }
 
 async function fillStorage() {
