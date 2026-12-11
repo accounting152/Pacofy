@@ -258,6 +258,8 @@ async function retrySource(id, t) {
 }
 
 async function safePlay(id, retried = false) {
+  P.userPaused = false;
+  stopResume();
   try {
     await audio.play();
   } catch (e) {
@@ -280,7 +282,7 @@ function next(auto = false) {
   if (auto && P.repeat === "one") { audio.currentTime = 0; audio.play(); return; }
   if (P.index < P.queue.length - 1) P.index++;
   else if (P.repeat === "all" || !auto) P.index = 0;
-  else { audio.pause(); updatePlayerUI(); return; }
+  else { userPause(); updatePlayerUI(); return; }
   loadCurrent(true);
 }
 
@@ -296,7 +298,7 @@ function togglePlay() {
     if (all.length) playList(all.map((s) => s.id), 0);
     return;
   }
-  audio.paused ? safePlay(current().id) : audio.pause();
+  audio.paused ? safePlay(current().id) : userPause();
 }
 
 function toggleShuffle() {
@@ -376,12 +378,51 @@ async function updateMediaSession() {
   });
 }
 
+// ---------- Llamadas y otras interrupciones ----------
+// Si la música se para sin que tú la pares (una llamada, Siri, un aviso...),
+// Pacofy la vuelve a poner sola en cuanto el iPhone lo permite.
+function userPause() { P.userPaused = true; stopResume(); audio.pause(); }
+
+function stopResume() { clearInterval(P.resumeTimer); P.resumeTimer = null; }
+
+function tryResume() {
+  if (P.userPaused || !audio.paused || !current() || !audio.getAttribute("src")) { if (!audio.paused) stopResume(); return; }
+  if (Date.now() > (P.resumeUntil || 0)) { stopResume(); return; }
+  audio.play().then(() => { stopResume(); setupMediaSession(); updateMediaSession(); }).catch(() => { /* aún en la llamada */ });
+}
+
+function startResume() {
+  if (P.userPaused || !current()) return;
+  P.resumeUntil = Date.now() + 30 * 60 * 1000; // hasta 30 minutos de llamada
+  if (!P.resumeTimer) P.resumeTimer = setInterval(tryResume, 1500);
+}
+
+audio.addEventListener("pause", () => {
+  if ("mediaSession" in navigator) navigator.mediaSession.playbackState = "paused";
+  if (!P.userPaused && !audio.ended && !P.advancing) startResume();
+});
+audio.addEventListener("playing", () => {
+  if ("mediaSession" in navigator) navigator.mediaSession.playbackState = "playing";
+  stopResume();
+});
+for (const ev of ["visibilitychange", "focus", "pageshow"]) {
+  (ev === "visibilitychange" ? document : window).addEventListener(ev, () => { if (P.resumeTimer) tryResume(); });
+}
+try {
+  if (navigator.audioSession) {
+    navigator.audioSession.addEventListener?.("statechange", () => {
+      if (navigator.audioSession.state === "interrupted") startResume();
+      else if (navigator.audioSession.state === "active" || navigator.audioSession.state === "inactive") tryResume();
+    });
+  }
+} catch { /* no disponible */ }
+
 function setupMediaSession() {
   if (!("mediaSession" in navigator)) return;
   const ms = navigator.mediaSession;
   const h = (a, fn) => { try { ms.setActionHandler(a, fn); } catch { /* no soportado */ } };
   h("play", () => { const s = current(); s ? safePlay(s.id) : audio.play(); });
-  h("pause", () => audio.pause());
+  h("pause", () => userPause());
   h("previoustrack", prev);
   h("nexttrack", () => next());
   h("seekto", (e) => { if (e.seekTime != null) audio.currentTime = e.seekTime; });
@@ -876,7 +917,7 @@ function renderSettings() {
   <div class="card">
     <button class="btn danger" data-action="wipe">Borrar todo</button>
   </div>
-  <p class="hint" style="text-align:center">Pacofy 2.1</p>`;
+  <p class="hint" style="text-align:center">Pacofy 2.2</p>`;
 }
 
 async function fillStorage() {
@@ -1583,7 +1624,7 @@ document.addEventListener("click", async (e) => {
     case "m-delete": {
       const s = S.songs.get(id);
       if (!(await confirmSheet(`¿Borrar «${s.title}» del iPhone?`, "Borrar"))) return;
-      if (current()?.id === id) { audio.pause(); P.queue.splice(P.index, 1); P.index = Math.min(P.index, P.queue.length - 1); if (P.index < 0) { P.queue = []; audio.removeAttribute("src"); } }
+      if (current()?.id === id) { userPause(); P.queue.splice(P.index, 1); P.index = Math.min(P.index, P.queue.length - 1); if (P.index < 0) { P.queue = []; audio.removeAttribute("src"); } }
       await db.deleteSong(id);
       S.songs.delete(id);
       S.playlists.forEach((p) => { p.songIds = p.songIds.filter((x) => x !== id); });
@@ -1682,7 +1723,7 @@ document.addEventListener("click", async (e) => {
     case "import-backup": $("#backup-input").click(); break;
     case "wipe": {
       if (!(await confirmSheet("¿Borrar TODAS las canciones y listas del iPhone?", "Sí, borrar todo"))) return;
-      audio.pause(); audio.removeAttribute("src"); P.queue = []; P.index = -1;
+      userPause(); audio.removeAttribute("src"); P.queue = []; P.index = -1;
       await db.clearAll(); S.songs.clear(); S.playlists = []; render(); updatePlayerUI(); toast("Todo borrado"); break;
     }
   }
