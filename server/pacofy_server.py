@@ -20,6 +20,7 @@ import sys
 import threading
 import time
 import traceback
+import unicodedata
 import uuid
 from http import HTTPStatus
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
@@ -112,6 +113,7 @@ QUEUE_COND = threading.Condition(JOBS_LOCK)
 PAUSE_MIN = float(os.environ.get("PACOFY_PAUSA_MIN", "10"))  # segundos entre una canción y la siguiente
 PAUSE_MAX = float(os.environ.get("PACOFY_PAUSA_MAX", "20"))
 REQUEST_PAUSE = 0.75  # segundos entre las peticiones de una misma canción
+MAX_ALTERNATIVES = 5  # si un vídeo no se deja descargar, cuántos vídeos más de la misma canción se prueban
 
 BLOCK_RE = re.compile(r"not a bot|HTTP Error 429|too many requests|rate-limited|try again later", re.I)
 FORBIDDEN_RE = re.compile(r"HTTP Error 403", re.I)
@@ -254,6 +256,8 @@ def new_job(kind, value, owner, title_hint=None):
         "source_url": value if kind == "url" else "",
         "has_cover": False,
         "blocked": False,  # True si YouTube ha frenado al PC
+        "alternative": 0,  # qué otro vídeo se está probando, y de cuántos
+        "alternatives": 0,
         "created": time.time(),
     }
     with QUEUE_COND:
@@ -270,10 +274,33 @@ LIVE_WORDS = re.compile(
 GOOD_WORDS = re.compile(r"official (audio|video|music video)|vídeo oficial|video oficial|audio oficial|remaster", re.I)
 
 
-def pick_studio(query):
-    """Busca en YouTube y elige la versión de estudio u oficial: nada de directos ni conciertos
-    (salvo que se pida expresamente, p. ej. «Estopa - La raja de tu falda en directo»).
-    Hace una sola búsqueda; si falla, no se repite, para no insistirle a YouTube."""
+def words(text):
+    """Palabras sin acentos ni mayúsculas, para comparar títulos."""
+    t = unicodedata.normalize("NFD", text or "").encode("ascii", "ignore").decode().lower().replace("'", "")
+    return set(re.findall(r"[a-z0-9]+", t))
+
+
+def same_song(query, entry):
+    """¿Es este vídeo la canción pedida? Para no guardar otra canción distinta como si fuera esta:
+    el título tiene que estar entero, y del artista, al menos una palabra (en el título o en el canal)."""
+    q = re.sub(r"^\s*\d{1,3}[.)]\s+", "", query)  # "43. Artista - Canción"
+    q = re.sub(r"[\(\[][^\)\]]*[\)\]]", " ", q)  # "(2014)", "[Remastered]"
+    parts = re.split(r"\s+[-–—]\s+", q.strip(), maxsplit=1)
+    title = words(entry.get("title"))
+    everything = title | words(entry.get("channel") or entry.get("uploader"))
+    if len(parts) == 1:
+        return bool(words(q)) and words(q) <= everything
+    artist = words(parts[0]) - {"feat", "ft", "featuring", "the", "and", "y", "el", "la", "los", "las", "de"}
+    song = words(re.sub(r"\b(feat|ft|featuring)\b.*$", "", parts[1], flags=re.I))
+    # Los canales juntan las palabras: "MarkRonsonVEVO"
+    by_artist = not artist or any(a == w or (len(a) > 3 and a in w) for a in artist for w in everything)
+    return bool(song) and song <= title and by_artist
+
+
+def find_videos(query):
+    """Busca en YouTube y devuelve los vídeos que se pueden probar, el mejor primero: la versión de estudio
+    u oficial, nada de directos ni conciertos (salvo que se pida expresamente, p. ej. «Estopa - La raja de
+    tu falda en directo»). Es una sola búsqueda: los demás vídeos salen de los mismos resultados."""
     want_live = bool(LIVE_WORDS.search(query))
     opts = {"quiet": True, "no_warnings": True, "extract_flat": True, "noplaylist": True,
             "sleep_interval_requests": REQUEST_PAUSE}
@@ -282,7 +309,7 @@ def pick_studio(query):
     entries = [e for e in res.get("entries") or [] if e and e.get("id")]
     if not entries:
         raise RuntimeError("No he encontrado nada en YouTube con ese nombre.")
-    best, best_score = None, None
+    scored = []
     for i, e in enumerate(entries):
         title = e.get("title") or ""
         channel = e.get("channel") or e.get("uploader") or ""
@@ -301,11 +328,10 @@ def pick_studio(query):
             score += 4
         if "vevo" in channel.lower():
             score += 3
-        if best_score is None or score > best_score:
-            best, best_score = e, score
-    if not best:
-        best = entries[0]
-    return f"https://www.youtube.com/watch?v={best['id']}"
+        scored.append((score, e))
+    ranked = [e for _, e in sorted(scored, key=lambda x: -x[0])] or entries[:1]
+    others = [e for e in ranked[1:] if same_song(query, e)][:MAX_ALTERNATIVES]
+    return [f"https://www.youtube.com/watch?v={e['id']}" for e in ranked[:1] + others]
 
 
 def update(job_id, **kw):
@@ -341,17 +367,25 @@ def stop_queue():
     print(f"! YouTube ha frenado las descargas. Cola parada ({n} canciones en espera). Prueba dentro de unas horas.")
 
 
+youtube_done = None  # cuándo se terminó de usar YouTube por última vez
+
+
+def pause():
+    """Espera entre un vídeo y el siguiente, contando desde la última vez que se usó YouTube."""
+    if youtube_done is not None:
+        wait = youtube_done + random.uniform(PAUSE_MIN, PAUSE_MAX) - time.monotonic()
+        if wait > 0:
+            time.sleep(wait)
+
+
 def work_loop():
     """Un solo trabajador: una canción, una pausa, la siguiente."""
+    global youtube_done
     owner = None
-    youtube_done = None  # cuándo se terminó de usar YouTube por última vez
-    forbidden = 0  # rechazos (403) seguidos
+    forbidden = 0  # canciones seguidas rechazadas (403)
     while True:
         job_id = next_job(owner)
-        if youtube_done is not None:
-            wait = youtube_done + random.uniform(PAUSE_MIN, PAUSE_MAX) - time.monotonic()
-            if wait > 0:
-                time.sleep(wait)
+        pause()
         owner = JOBS[job_id]["owner"] if job_id in JOBS else None
         try:
             result = run_job(job_id)
@@ -359,13 +393,33 @@ def work_loop():
             traceback.print_exc()
             result = "error"
         youtube_done = time.monotonic()
-        # Un 403 suelto puede ser cosa de ese vídeo; dos seguidos ya son un freno.
+        # Una canción rechazada puede ser cosa de sus vídeos; dos seguidas ya son un freno.
         forbidden = forbidden + 1 if result == "403" else 0
         if forbidden >= 2:
             update(job_id, error=BLOCK_MSG, blocked=True)
         if result == "frenado" or forbidden >= 2:
             forbidden = 0
             stop_queue()
+
+
+def download_first(job_id, targets, opts):
+    """Descarga el primer vídeo que se deje. Si uno falla, prueba el siguiente, con su pausa.
+    Si YouTube frena al PC no se prueba ninguno más: solo serviría para alargar el freno."""
+    global youtube_done
+    for n, target in enumerate(targets):
+        if n:
+            print(f"  Ese vídeo no se puede descargar. Probando otro ({n} de {len(targets) - 1})...")
+            update(job_id, status="descargando", progress=0, alternative=n, alternatives=len(targets) - 1)
+            for f in DATA_DIR.glob(f"{job_id}.*"):  # restos del vídeo anterior
+                f.unlink(missing_ok=True)
+            pause()
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                return ydl.extract_info(target, download=True)
+        except yt_dlp.utils.DownloadError as e:
+            youtube_done = time.monotonic()
+            if BLOCK_RE.search(str(e)) or n == len(targets) - 1:
+                raise
 
 
 def run_job(job_id):
@@ -376,7 +430,8 @@ def run_job(job_id):
             raise RuntimeError("Falta yt-dlp en el PC. Ejecuta iniciar.bat otra vez.")
         if not ffmpeg_available():
             raise RuntimeError("Falta ffmpeg en el PC (mira las instrucciones).")
-        target = job["input"] if job["kind"] == "url" else pick_studio(job["input"])
+        # Con un enlace se baja justo ese vídeo; con un nombre hay varios candidatos.
+        targets = [job["input"]] if job["kind"] == "url" else find_videos(job["input"])
         out_tmpl = str(DATA_DIR / f"{job_id}.%(ext)s")
 
         def hook(d):
@@ -402,8 +457,7 @@ def run_job(job_id):
             ],
         }
         update(job_id, status="descargando")
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(target, download=True)
+        info = download_first(job_id, targets, opts)
         if info and info.get("entries"):
             entries = [e for e in info["entries"] if e]
             if not entries:
@@ -458,9 +512,13 @@ def run_job(job_id):
         if BLOCK_RE.search(msg):
             update(job_id, status="error", error=BLOCK_MSG, blocked=True)
             return "frenado"
+        tried = job["alternative"] + 1
+        many = f"No se ha podido descargar ninguno de los {tried} vídeos que he probado." if tried > 1 else None
         if FORBIDDEN_RE.search(msg):
-            update(job_id, status="error", error=FORBIDDEN_MSG)
+            update(job_id, status="error", error=many or FORBIDDEN_MSG)
             return "403"
+        if many:
+            msg = many
         update(job_id, status="error", error=msg[:300])
         return "error"
 

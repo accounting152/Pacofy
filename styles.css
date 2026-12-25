@@ -80,6 +80,7 @@ label.field input, label.field select { margin-top: 6px; }
 .job.error .s { color: var(--danger); }
 .notice { background: var(--bg3); border-left: 4px solid #f5a623; border-radius: 10px; padding: 12px 14px; margin: 8px 0; font-size: 14px; }
 .notice p { margin: 6px 0 0; line-height: 1.4; }
+a.btn { text-align: center; text-decoration: none; box-sizing: border-box; }
 #jobs > .btn { margin: 10px 0; }
 
 .mini { position: fixed; left: 8px; right: 8px; bottom: calc(var(--tabs-h) + var(--safe-bottom) + 6px); z-index: 10;

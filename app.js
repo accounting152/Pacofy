@@ -879,6 +879,31 @@ const JOB_WAITING = ["en_cola", "descargando", "convirtiendo"];
 const isDone = (j) => ["listo", "repetida"].includes(j.status);
 const canRetry = (j) => j.status === "error" && !!j.id; // sin id: el enlace no era de YouTube
 
+// ---------- Plan B: buscar la canción en webs de música gratis y legal ----------
+const PLAN_B = [
+  ["Jamendo", (q) => `https://www.jamendo.com/search/tracks?q=${encodeURIComponent(q)}`],
+  ["Free Music Archive", (q) => `https://freemusicarchive.org/search?quicksearch=${encodeURIComponent(q)}`],
+  ["Internet Archive", (q) => `https://archive.org/search.php?query=${encodeURIComponent(`(${q}) AND mediatype:audio`)}`],
+];
+const hasPlanB = (j) => canRetry(j) && !j.saveFailed && !/^https?:/i.test(j.input);
+// "43. Mark Ronson feat. Bruno Mars – Uptown Funk (2014)" → artista y canción, sin adornos
+function splitSong(input) {
+  const t = input.replace(/^\s*\d{1,3}[.)]\s+/, "").replace(/[([][^)\]]*[)\]]/g, " ").trim();
+  const m = t.match(/^(.+?)\s+[-–—]\s+(.+)$/);
+  return m ? { artist: m[1].replace(/\s+(feat|ft|featuring)\b.*$/i, "").trim(), title: m[2].trim() } : { artist: "", title: t };
+}
+
+function planBSheet(j) {
+  const { artist, title } = splitSong(j.input);
+  const q = `${artist} ${title}`.replace(/[^\p{L}\p{N}' ]+/gu, " ").replace(/\s+/g, " ").trim();
+  sheet(`<h2>Plan B: ${esc(title)}</h2>
+    <p class="hint">Busca la canción en estas webs gratuitas y legales. Casi nunca tienen los éxitos originales, así que escúchala antes: puede ser una versión.</p>
+    ${PLAN_B.map(([name, url]) => `<a class="btn secondary" target="_blank" rel="noopener" href="${esc(url(q))}">Buscar en ${name}</a>`).join("")}
+    <p class="hint">Si la encuentras, descárgala en el iPhone, vuelve aquí y elige el archivo.</p>
+    <button class="btn" data-action="plan-b-import" data-id="${esc(j.id)}">Añadir el archivo descargado</button>
+    <button class="btn secondary" data-action="close-sheet">Cerrar</button>`);
+}
+
 function renderJobs() {
   if (!S.jobs.length) return "";
   const left = S.jobs.filter((j) => JOB_WAITING.includes(j.status)).length;
@@ -892,12 +917,12 @@ function renderJobs() {
     ? `<button class="btn" data-action="retry-jobs">${failed === 1 ? "Reintentar la que falló" : `Reintentar las ${failed} que fallaron`}</button>` : "";
   return `<div class="section-title" style="font-size:15px">Conversiones</div>${notice}${retry}` + S.jobs.map((j) => {
     const waiting = j.status === "error" && j.blocked;
-    const label = { en_cola: "En cola", descargando: "Descargando…", convirtiendo: "Convirtiendo a mp3…", guardando: j.saveTry > 1 ? `Se cortó la conexión. Guardando otra vez (${j.saveTry} de ${SAVE_WAITS.length + 1})…` : "Guardando en el iPhone…", listo: "✓ Añadida", repetida: "Ya la tenías: no la he repetido", error: waiting ? "Pendiente: YouTube la ha frenado" : "Error: " + (j.error || "") }[j.status] || j.status;
+    const label = { en_cola: "En cola", descargando: j.alternative ? `Ese vídeo no se puede descargar. Probando otro (${j.alternative} de ${j.alternatives})…` : "Descargando…", convirtiendo: "Convirtiendo a mp3…", guardando: j.saveTry > 1 ? `Se cortó la conexión. Guardando otra vez (${j.saveTry} de ${SAVE_WAITS.length + 1})…` : "Guardando en el iPhone…", listo: "✓ Añadida", repetida: "Ya la tenías: no la he repetido", error: waiting ? "Pendiente: YouTube la ha frenado" : "Error: " + (j.error || "") }[j.status] || j.status;
     return `<div class="job${j.status === "error" && !waiting ? " error" : ""}"><div class="text">
       <div class="t">${esc(["listo", "repetida"].includes(j.status) ? `${j.artist ? j.artist + " - " : ""}${j.title}` : j.input)}</div>
       <div class="s">${esc(label)}</div>
       ${!["listo", "error", "repetida"].includes(j.status) ? `<div class="bar"><div style="width:${j.progress || 3}%"></div></div>` : ""}
-      </div></div>`;
+      </div>${hasPlanB(j) ? `<button class="pill" data-action="plan-b" data-id="${esc(j.id)}">Plan B</button>` : ""}</div>`;
   }).join("") + (S.jobs.some(isDone) ? `<button class="pill" style="margin-top:8px" data-action="clear-jobs">Limpiar terminadas</button>`
     : S.jobs.some((j) => j.status === "error") ? `<button class="pill" style="margin-top:8px" data-action="clear-failed">Quitar las que fallaron</button>` : "");
 }
@@ -1279,6 +1304,12 @@ async function retryJobs() {
   if (retrying) return;
   retrying = true;
   try {
+    // Las que ya tienes (por ejemplo, añadidas con el plan B) no se vuelven a pedir.
+    for (const j of S.jobs.filter((x) => canRetry(x) && !x.force)) {
+      const { artist, title } = splitSong(j.input);
+      const dupe = artist && findDuplicate(artist, title);
+      if (dupe) Object.assign(j, { status: "repetida", title: dupe.title, artist: dupe.artist });
+    }
     const failed = S.jobs.filter(canRetry);
     // Si el mp3 ya está hecho en el PC, basta con volver a guardarlo: no hace falta pedírselo a YouTube.
     for (const j of failed.filter((x) => x.saveFailed)) Object.assign(j, { status: "convirtiendo", error: null, saveFailed: false });
@@ -1797,6 +1828,15 @@ document.addEventListener("click", async (e) => {
     case "yt-skip-dups": closeSheet(); startYoutube(S.pendingLines.filter((l) => !S.pendingDups.has(l)), true); $("#yt-input") && ($("#yt-input").value = ""); break;
     case "yt-force": closeSheet(); startYoutube(S.pendingLines, true); $("#yt-input") && ($("#yt-input").value = ""); break;
     case "mic": dictate(el.dataset.target, el); break;
+    case "plan-b": { const j = S.jobs.find((x) => x.id === id); if (j) planBSheet(j); break; }
+    case "plan-b-import": {
+      importFiles._target = S.jobs.find((x) => x.id === id)?.target || "";
+      const fi = $("#file-input");
+      fi.accept = "audio/*,.mp3,.m4a,.aac,.wav,.flac,.ogg,.opus,.aiff";
+      closeSheet();
+      fi.click();
+      break;
+    }
     case "retry-jobs": retryJobs(); break;
     case "clear-jobs": S.jobs = S.jobs.filter((j) => !isDone(j)); refreshJobs(); break;
     case "clear-failed": S.jobs = S.jobs.filter((j) => j.status !== "error"); refreshJobs(); break;

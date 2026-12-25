@@ -101,6 +101,11 @@ Pacofy convierte **de una en una y con pausas** de 10 a 20 segundos, para que Yo
 Si varios usuarios convierten a la vez, el PC se va turnando entre ellos.
 Si aun así sale **«YouTube ha frenado las descargas»**, Pacofy para la cola (la de todos). Espera unas horas y pulsa **Reintentar**: solo se piden las que faltan.
 
+### Si una canción no se puede descargar
+Si la buscas por su nombre y el primer vídeo falla, Pacofy prueba **hasta 5 vídeos más** de la misma canción. Con un enlace se baja solo ese vídeo.
+Si ninguno funciona, aparece el botón **Plan B**: busca la canción en Jamendo, Free Music Archive e Internet Archive, y luego añades tú el archivo descargado.
+Cuando YouTube frena al PC no se prueban más vídeos, porque alargaría el freno.
+
 ### Si YouTube deja de funcionar
 Cierra la ventana del servidor y vuelve a abrir **iniciar.bat**: se actualiza solo.
 
