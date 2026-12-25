@@ -199,23 +199,68 @@ function current() { return S.songs.get(P.queue[P.index]); }
 
 // Pone la canción en el reproductor. En iPhone suena mejor si el audio se sirve
 // como un archivo normal (a través de la app sin conexión) que como "blob".
-async function setSource(song, useBlob) {
+// Tipo real del audio mirando sus primeros bytes (el iPhone no reproduce un audio sin tipo correcto).
+async function playableBlob(song) {
+  const blob = S.memBlobs.get(song.id) || await db.getBlob("audio", song.id).catch(() => null);
+  if (!blob) return null;
+  if (/^(audio|video)\//.test(blob.type) && blob.type !== "audio/x-unknown") return blob;
+  const h = new Uint8Array(await blob.slice(0, 12).arrayBuffer());
+  const str = String.fromCharCode(...h);
+  let type = "audio/mpeg";
+  if (str.slice(4, 8) === "ftyp") type = song.isVideo ? "video/mp4" : "audio/mp4";
+  else if (str.startsWith("RIFF")) type = "audio/wav";
+  else if (str.startsWith("fLaC")) type = "audio/flac";
+  else if (str.startsWith("OggS")) type = "audio/ogg";
+  return new Blob([blob], { type });
+}
+
+// La canción se carga entera en memoria (blob). Así sigue sonando con la pantalla bloqueada,
+// sin depender de la parte de la app que funciona sin conexión, que el iPhone duerme en segundo plano.
+async function makeUrl(song) {
+  const blob = await playableBlob(song);
+  if (!blob) { toast("No encuentro el audio de esta canción. Prueba «Restaurar desde el PC»."); return null; }
+  if (blob.size < 2000) { toast("El audio de esta canción está vacío. Prueba «Restaurar desde el PC»."); return null; }
+  return URL.createObjectURL(blob);
+}
+
+function useUrl(url, mode) {
   const oldUrl = P.currentUrl;
-  P.currentUrl = null;
-  if (!useBlob && navigator.serviceWorker?.controller) {
-    audio.src = `media/${encodeURIComponent(song.id)}?t=${Date.now()}`;
-    P.srcMode = "sw";
-  } else {
-    const blob = S.memBlobs.get(song.id) || await db.getBlob("audio", song.id).catch(() => null);
-    if (!blob) { toast("No encuentro el audio de esta canción. Prueba «Restaurar desde el PC»."); return false; }
-    if (blob.size < 2000) { toast("El audio de esta canción está vacío. Prueba «Restaurar desde el PC»."); return false; }
-    P.currentUrl = URL.createObjectURL(blob);
-    audio.src = P.currentUrl;
-    P.srcMode = "blob";
-  }
+  P.currentUrl = mode === "blob" ? url : null;
+  audio.src = url;
+  P.srcMode = mode;
   audio.load();
-  if (oldUrl) setTimeout(() => URL.revokeObjectURL(oldUrl), 10000);
+  if (oldUrl && oldUrl !== url) setTimeout(() => URL.revokeObjectURL(oldUrl), 10000);
+}
+
+async function setSource(song, useSw) {
+  if (useSw && navigator.serviceWorker?.controller) {
+    useUrl(`media/${encodeURIComponent(song.id)}?t=${Date.now()}`, "sw");
+    return true;
+  }
+  const url = await makeUrl(song);
+  if (!url) return false;
+  if (current()?.id !== song.id) { URL.revokeObjectURL(url); return false; }
+  useUrl(url, "blob");
   return true;
+}
+
+// Deja preparada la siguiente canción para que el cambio sea instantáneo (también bloqueado).
+function nextId() {
+  if (!P.queue.length) return null;
+  if (P.repeat === "one") return null;
+  if (P.index < P.queue.length - 1) return P.queue[P.index + 1];
+  return P.repeat === "all" ? P.queue[0] : null;
+}
+
+async function preloadNext() {
+  const id = nextId();
+  if (!id || P.pre?.id === id) return;
+  const song = S.songs.get(id);
+  if (!song) return;
+  const blob = await playableBlob(song).catch(() => null);
+  if (!blob || nextId() !== id) return;
+  if (P.pre) URL.revokeObjectURL(P.pre.url);
+  P.pre = { id, url: URL.createObjectURL(blob) };
 }
 
 async function loadCurrent(autoplay) {
@@ -223,17 +268,16 @@ async function loadCurrent(autoplay) {
   if (!song) return;
   P.errRetry = null;
   P.advancing = false;
-  const mem = S.memBlobs.has(song.id);
-  if (!mem && navigator.serviceWorker?.controller) {
-    // Con la pantalla bloqueada (p. ej. en el coche) el iPhone solo deja seguir sonando
-    // si la siguiente canción se pone al momento, sin esperas. Por eso aquí no se espera nada.
-    setSource(song, false);
+  if (P.pre && P.pre.id === song.id) {
+    const url = P.pre.url; P.pre = null;
+    useUrl(url, "blob"); // sin esperas: importante con la pantalla bloqueada
     if (autoplay) safePlay(song.id);
   } else {
-    if (!mem && !(await db.has("audio", song.id).catch(() => true))) { toast("No encuentro el audio de esta canción. Prueba «Restaurar desde el PC»."); return; }
-    if (!(await setSource(song, mem))) return;
+    if (P.pre) { URL.revokeObjectURL(P.pre.url); P.pre = null; }
+    if (!(await setSource(song, false))) return;
     if (autoplay) safePlay(song.id);
   }
+  setTimeout(preloadNext, 3000);
   song.plays = (song.plays || 0) + 1;
   song.lastPlayed = Date.now();
   saveSong(song);
@@ -251,8 +295,8 @@ async function loadCurrent(autoplay) {
 async function retrySource(id, t) {
   const song = current();
   if (!song || song.id !== id) return false;
-  const useBlob = P.srcMode !== "blob";
-  if (!(await setSource(song, useBlob))) return false;
+  const useSw = P.srcMode === "blob";
+  if (!(await setSource(song, useSw))) return false;
   if (t) audio.addEventListener("loadedmetadata", () => { try { audio.currentTime = t; } catch { /* nada */ } }, { once: true });
   return true;
 }
@@ -378,6 +422,25 @@ async function updateMediaSession() {
   });
 }
 
+// ---------- Registro del reproductor (para encontrar fallos en el iPhone) ----------
+const PLOG_KEY = "pacofy-registro";
+function plog(what) {
+  try {
+    const t = new Date();
+    const line = `${t.toLocaleTimeString("es-ES")} ${what} [${P.srcMode || "-"} t=${(audio.currentTime || 0).toFixed(1)} ${document.visibilityState}${navigator.audioSession ? " ses=" + navigator.audioSession.state : ""}]`;
+    const arr = JSON.parse(localStorage.getItem(PLOG_KEY) || "[]");
+    arr.push(line);
+    localStorage.setItem(PLOG_KEY, JSON.stringify(arr.slice(-150)));
+  } catch { /* nada */ }
+}
+for (const ev of ["play", "playing", "pause", "ended", "stalled", "waiting", "error", "emptied", "abort"]) {
+  audio.addEventListener(ev, () => plog(ev + (ev === "error" && audio.error ? " " + audio.error.code : "") + (ev === "pause" ? (P.userPaused ? " (tú)" : " (iPhone)") : "")));
+}
+document.addEventListener("visibilitychange", () => plog("pantalla " + document.visibilityState));
+window.addEventListener("pagehide", () => plog("app en segundo plano"));
+window.addEventListener("pageshow", () => plog("app vuelve"));
+try { navigator.audioSession?.addEventListener?.("statechange", () => plog("sesión de audio " + navigator.audioSession.state)); } catch { /* nada */ }
+
 // ---------- Llamadas y otras interrupciones ----------
 // Si la música se para sin que tú la pares (una llamada, Siri...), Pacofy NO intenta
 // ponerla mientras dura la llamada. Solo la vuelve a poner cuando el iPhone avisa de que
@@ -429,7 +492,7 @@ try {
 function setupMediaSession() {
   if (!("mediaSession" in navigator)) return;
   const ms = navigator.mediaSession;
-  const h = (a, fn) => { try { ms.setActionHandler(a, fn); } catch { /* no soportado */ } };
+  const h = (a, fn) => { try { ms.setActionHandler(a, (e) => { plog("botón " + a); fn(e); }); } catch { /* no soportado */ } };
   h("play", () => { const s = current(); s ? safePlay(s.id) : audio.play(); });
   h("pause", () => userPause());
   h("previoustrack", prev);
@@ -924,9 +987,14 @@ function renderSettings() {
     <button class="btn secondary" data-action="normalize" ${S.settings.serverUrl ? "" : "disabled"}>Igualar volumen ahora</button>
   </div>
   <div class="card">
+    <h3>🔧 Registro del reproductor</h3>
+    <p class="hint">Si la música se para sola, pulsa aquí y pégale el texto a Paco.</p>
+    <button class="btn secondary" data-action="copy-log">Copiar registro</button>
+  </div>
+  <div class="card">
     <button class="btn danger" data-action="wipe">Borrar todo</button>
   </div>
-  <p class="hint" style="text-align:center">Pacofy 2.3</p>`;
+  <p class="hint" style="text-align:center">Pacofy 2.5</p>`;
 }
 
 async function fillStorage() {
@@ -1693,6 +1761,13 @@ document.addEventListener("click", async (e) => {
     case "mic": dictate(el.dataset.target, el); break;
     case "clear-jobs": S.jobs = S.jobs.filter((j) => !["listo", "error", "repetida"].includes(j.status)); refreshJobs(); break;
     case "paste-invite": pasteInvite(); break;
+    case "copy-log": {
+      const txt = `Pacofy 2.5 · ${navigator.userAgent}\n` + JSON.parse(localStorage.getItem(PLOG_KEY) || "[]").join("\n");
+      navigator.clipboard.writeText(txt).then(() => toast("Registro copiado. Pégalo en el chat."), () => {
+        sheet(`<h2>Registro</h2><textarea readonly style="min-height:300px;font-size:11px">${esc(txt)}</textarea><button class="btn secondary" data-action="close-sheet">Cerrar</button>`);
+      });
+      break;
+    }
     case "use-invite": applyInvite($("#invite-text").value); break;
     case "go-add": S.tab = "add"; render(); break;
     case "admin-add": {
