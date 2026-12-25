@@ -938,16 +938,56 @@ async function ocrPhotos(files) {
   }
 }
 
+const JOB_WAITING = ["en_cola", "descargando", "convirtiendo"];
+const isDone = (j) => ["listo", "repetida"].includes(j.status);
+const canRetry = (j) => j.status === "error" && !!j.id; // sin id: el enlace no era de YouTube
+
+// ---------- Plan B: buscar la canción en webs de música gratis y legal ----------
+const PLAN_B = [
+  ["Jamendo", (q) => `https://www.jamendo.com/search/tracks?q=${encodeURIComponent(q)}`],
+  ["Free Music Archive", (q) => `https://freemusicarchive.org/search?quicksearch=${encodeURIComponent(q)}`],
+  ["Internet Archive", (q) => `https://archive.org/search.php?query=${encodeURIComponent(`(${q}) AND mediatype:audio`)}`],
+];
+const hasPlanB = (j) => canRetry(j) && !j.saveFailed && !/^https?:/i.test(j.input);
+// "43. Mark Ronson feat. Bruno Mars – Uptown Funk (2014)" → artista y canción, sin adornos
+function splitSong(input) {
+  const t = input.replace(/^\s*\d{1,3}[.)]\s+/, "").replace(/[([][^)\]]*[)\]]/g, " ").trim();
+  const m = t.match(/^(.+?)\s+[-–—]\s+(.+)$/);
+  return m ? { artist: m[1].replace(/\s+(feat|ft|featuring)\b.*$/i, "").trim(), title: m[2].trim() } : { artist: "", title: t };
+}
+
+function planBSheet(j) {
+  const { artist, title } = splitSong(j.input);
+  const q = `${artist} ${title}`.replace(/[^\p{L}\p{N}' ]+/gu, " ").replace(/\s+/g, " ").trim();
+  sheet(`<h2>Plan B: ${esc(title)}</h2>
+    <p class="hint">Busca la canción en estas webs gratuitas y legales. Casi nunca tienen los éxitos originales, así que escúchala antes: puede ser una versión.</p>
+    ${PLAN_B.map(([name, url]) => `<a class="btn secondary" target="_blank" rel="noopener" href="${esc(url(q))}">Buscar en ${name}</a>`).join("")}
+    <p class="hint">Si la encuentras, descárgala en el iPhone, vuelve aquí y elige el archivo.</p>
+    <button class="btn" data-action="plan-b-import" data-id="${esc(j.id)}">Añadir el archivo descargado</button>
+    <button class="btn secondary" data-action="close-sheet">Cerrar</button>`);
+}
+
 function renderJobs() {
   if (!S.jobs.length) return "";
-  return `<div class="section-title" style="font-size:15px">Conversiones</div>` + S.jobs.map((j) => {
-    const label = { en_cola: "En cola", descargando: "Descargando…", convirtiendo: "Convirtiendo a mp3…", guardando: "Guardando en el iPhone…", listo: "✓ Añadida", repetida: "Ya la tenías: no la he repetido", error: "Error: " + (j.error || "") }[j.status] || j.status;
-    return `<div class="job${j.status === "error" ? " error" : ""}"><div class="text">
+  const left = S.jobs.filter((j) => JOB_WAITING.includes(j.status)).length;
+  const failed = S.jobs.filter(canRetry).length;
+  const blocked = S.jobs.filter((j) => j.status === "error" && j.blocked).length;
+  const notice = blocked && !left
+    ? `<div class="notice"><b>YouTube ha frenado las descargas</b>
+        <p>Pacofy ha parado para no empeorarlo. ${blocked === 1 ? "Queda 1 canción pendiente" : `Quedan ${blocked} canciones pendientes`}. Tus canciones están bien: espera unas horas y pulsa «Reintentar».</p></div>`
+    : left ? `<p class="hint">${left === 1 ? "Queda 1 canción" : `Quedan ${left} canciones`}. Van de una en una y con pausas para que YouTube no las frene. Si sales de Pacofy, el PC sigue; vuelve a abrirla para guardarlas en el iPhone.</p>` : "";
+  const retry = failed && !left
+    ? `<button class="btn" data-action="retry-jobs">${failed === 1 ? "Reintentar la que falló" : `Reintentar las ${failed} que fallaron`}</button>` : "";
+  return `<div class="section-title" style="font-size:15px">Conversiones</div>${notice}${retry}` + S.jobs.map((j) => {
+    const waiting = j.status === "error" && j.blocked;
+    const label = { en_cola: "En cola", descargando: j.alternative ? `Ese vídeo no se puede descargar. Probando otro (${j.alternative} de ${j.alternatives})…` : "Descargando…", convirtiendo: "Convirtiendo a mp3…", guardando: j.saveTry > 1 ? `Se cortó la conexión. Guardando otra vez (${j.saveTry} de ${SAVE_WAITS.length + 1})…` : "Guardando en el iPhone…", listo: "✓ Añadida", repetida: "Ya la tenías: no la he repetido", error: waiting ? "Pendiente: YouTube la ha frenado" : "Error: " + (j.error || "") }[j.status] || j.status;
+    return `<div class="job${j.status === "error" && !waiting ? " error" : ""}"><div class="text">
       <div class="t">${esc(["listo", "repetida"].includes(j.status) ? `${j.artist ? j.artist + " - " : ""}${j.title}` : j.input)}</div>
       <div class="s">${esc(label)}</div>
       ${!["listo", "error", "repetida"].includes(j.status) ? `<div class="bar"><div style="width:${j.progress || 3}%"></div></div>` : ""}
-      </div></div>`;
-  }).join("") + (S.jobs.some((j) => ["listo", "error", "repetida"].includes(j.status)) ? `<button class="pill" style="margin-top:8px" data-action="clear-jobs">Limpiar terminadas</button>` : "");
+      </div>${hasPlanB(j) ? `<button class="pill" data-action="plan-b" data-id="${esc(j.id)}">Plan B</button>` : ""}</div>`;
+  }).join("") + (S.jobs.some(isDone) ? `<button class="pill" style="margin-top:8px" data-action="clear-jobs">Limpiar terminadas</button>`
+    : S.jobs.some((j) => j.status === "error") ? `<button class="pill" style="margin-top:8px" data-action="clear-failed">Quitar las que fallaron</button>` : "");
 }
 
 function renderSettings() {
@@ -994,7 +1034,7 @@ function renderSettings() {
   <div class="card">
     <button class="btn danger" data-action="wipe">Borrar todo</button>
   </div>
-  <p class="hint" style="text-align:center">Pacofy 2.5</p>`;
+  <p class="hint" style="text-align:center">Pacofy 2.6</p>`;
 }
 
 async function fillStorage() {
@@ -1322,7 +1362,80 @@ async function startYoutube(fromLines, force = false) {
   }
   if (!fromLines) $("#yt-input").value = "";
   render();
+  persistJobs();
   pollJobs();
+}
+
+// Vuelve a pedir solo las canciones que fallaron.
+let retrying = false;
+async function retryJobs() {
+  if (retrying) return;
+  retrying = true;
+  try {
+    // Las que ya tienes (por ejemplo, añadidas con el plan B) no se vuelven a pedir.
+    for (const j of S.jobs.filter((x) => canRetry(x) && !x.force)) {
+      const { artist, title } = splitSong(j.input);
+      const dupe = artist && findDuplicate(artist, title);
+      if (dupe) Object.assign(j, { status: "repetida", title: dupe.title, artist: dupe.artist });
+    }
+    const failed = S.jobs.filter(canRetry);
+    // Si el mp3 ya está hecho en el PC, basta con volver a guardarlo: no hace falta pedírselo a YouTube.
+    for (const j of failed.filter((x) => x.saveFailed)) Object.assign(j, { status: "convirtiendo", error: null, saveFailed: false });
+    // La más antigua está al final de la lista: se piden en el mismo orden que la primera vez.
+    const again = failed.filter((x) => x.status === "error").reverse();
+    for (let i = 0; i < again.length; i += 100) {
+      const part = again.slice(i, i + 100);
+      try {
+        const r = await srv(serverBase() + "/api/jobs", {
+          method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ items: part.map((j) => j.input) }),
+        });
+        const res = await r.json();
+        if (!r.ok) throw new Error(res.error || r.status);
+        res.jobs.forEach((n, k) => Object.assign(part[k], { blocked: false }, n));
+      } catch {
+        checkConvert();
+        toast("No se pueden bajar canciones ahora. Contacta con Paco.", 4000);
+        break;
+      }
+    }
+  } finally { retrying = false; }
+  refreshJobs();
+  pollJobs();
+}
+
+// La lista de conversiones se guarda, para no perderla si el iPhone cierra Pacofy a mitad.
+let jobsSaved = "[]";
+function persistJobs() {
+  const keep = S.jobs.filter((j) => !isDone(j)).map((j) => ({
+    id: j.id, input: j.input, target: j.target, force: j.force, created: j.created, error: j.error, blocked: j.blocked, saveFailed: j.saveFailed,
+    status: j.status === "guardando" ? "convirtiendo" : j.status, // al volver se guarda desde el principio
+  }));
+  const text = JSON.stringify(keep);
+  if (text === jobsSaved) return;
+  jobsSaved = text;
+  db.put("settings", keep, "jobs").catch(() => { jobsSaved = ""; });
+}
+
+async function restoreJobs() {
+  const saved = await db.get("settings", "jobs").catch(() => null);
+  if (!saved?.length) return;
+  S.jobs.push(...saved);
+  refreshJobs();
+  pollJobs();
+}
+
+async function pollJob(j) {
+  try {
+    const r = await srv(`${serverBase()}/api/jobs/${j.id}`);
+    if (r.status === 404) { // el PC se ha reiniciado o ha pasado más de un día
+      Object.assign(j, { status: "error", error: "El PC se reinició antes de terminarla. Pulsa «Reintentar»." });
+      return;
+    }
+    if (!r.ok) throw new Error();
+    const data = await r.json();
+    Object.assign(j, { ...data, target: j.target });
+    if (data.status === "listo") { await saveJob(j); autoLyrics(); }
+  } catch { /* reintenta luego */ }
 }
 
 let polling = false;
@@ -1330,22 +1443,42 @@ async function pollJobs() {
   if (polling) return;
   polling = true;
   try {
-    while (S.jobs.some((j) => ["en_cola", "descargando", "convirtiendo"].includes(j.status))) {
-      for (const j of S.jobs.filter((j) => ["en_cola", "descargando", "convirtiendo"].includes(j.status))) {
-        try {
-          const r = await srv(`${serverBase()}/api/jobs/${j.id}`);
-          if (!r.ok) throw new Error();
-          const data = await r.json();
-          Object.assign(j, { ...data, target: j.target });
-          if (data.status === "listo") { await saveJob(j); autoLyrics(); }
-        } catch { /* reintenta luego */ }
-      }
+    while (S.jobs.some((j) => JOB_WAITING.includes(j.status))) {
+      // El PC va por orden: basta con preguntar por las que están en marcha y las primeras de la cola.
+      const queued = S.jobs.filter((j) => j.status === "en_cola").sort((a, b) => (a.created || 0) - (b.created || 0));
+      const active = S.jobs.filter((j) => JOB_WAITING.includes(j.status) && j.status !== "en_cola");
+      for (const j of [...active, ...queued.slice(0, 3)]) await pollJob(j);
+      // Si YouTube ha frenado al PC, la cola entera se ha parado: se actualiza todo de una vez.
+      if ([...active, ...queued.slice(0, 3)].some((j) => j.blocked)) for (const j of queued.slice(3)) await pollJob(j);
       refreshJobs();
       await new Promise((r) => setTimeout(r, 1500));
     }
   } finally {
     polling = false;
     refreshJobs();
+  }
+}
+
+// Baja un archivo del PC. Si se corta la conexión, espera un poco y lo vuelve a intentar.
+const SAVE_WAITS = [2000, 5000, 10000, 20000];
+async function downloadFromPc(j, path, size) {
+  for (let i = 0; ; i++) {
+    j.saveTry = i + 1;
+    if (i) refreshJobs();
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), 120000);
+    try {
+      const r = await srv(serverBase() + path, { signal: ctl.signal });
+      if (r.status === 404) throw Object.assign(new Error("Ya no está en el PC"), { gone: true });
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      const buf = await r.arrayBuffer();
+      if (size && buf.byteLength !== size) throw new Error("Llegó incompleto");
+      return buf;
+    } catch (e) {
+      if (e.gone || i >= SAVE_WAITS.length) throw Object.assign(e, { download: true });
+      console.warn("descarga", path, e);
+    } finally { clearTimeout(timer); }
+    await new Promise((r) => setTimeout(r, SAVE_WAITS[i]));
   }
 }
 
@@ -1360,13 +1493,11 @@ async function saveJob(j) {
   j.status = "guardando";
   refreshJobs();
   try {
-    const r = await srv(`${serverBase()}/api/files/${j.id}.mp3`);
-    if (!r.ok) throw new Error("descarga");
-    const blob = new Blob([await r.arrayBuffer()], { type: "audio/mpeg" });
+    const blob = new Blob([await downloadFromPc(j, `/api/files/${j.id}.mp3`, j.size)], { type: "audio/mpeg" });
     let cover = null;
     if (j.has_cover) {
-      const c = await srv(`${serverBase()}/api/files/${j.id}.jpg`).catch(() => null);
-      if (c?.ok) cover = new Blob([await c.arrayBuffer()], { type: "image/jpeg" });
+      const c = await downloadFromPc(j, `/api/files/${j.id}.jpg`).catch(() => null); // sin carátula también vale
+      if (c) cover = new Blob([c], { type: "image/jpeg" });
     }
     const song = {
       id: uid(), title: cleanYoutubeTitle(j.title || j.input), artist: j.artist || "", album: j.album || "", genre: "",
@@ -1382,13 +1513,19 @@ async function saveJob(j) {
     j.status = "listo";
   } catch (e) {
     j.status = "error";
-    j.error = e?.name === "QuotaExceededError" ? "No queda espacio en el iPhone" : "No se pudo guardar en el iPhone";
+    j.saveFailed = !e?.gone;
+    j.error = e?.name === "QuotaExceededError" ? "No queda espacio en el iPhone"
+      : e?.gone ? "El mp3 ya no está en el PC. Pulsa «Reintentar»."
+      : e?.download ? "Se cortó la conexión con el PC al guardarla. Pulsa «Reintentar»."
+      : "No se pudo guardar en el iPhone";
+    console.warn("guardar", e);
   }
 }
 
 function refreshJobs() {
   const el = $("#jobs");
   if (el) el.innerHTML = renderJobs();
+  persistJobs();
 }
 
 async function testServer() {
@@ -1759,10 +1896,21 @@ document.addEventListener("click", async (e) => {
     case "yt-skip-dups": closeSheet(); startYoutube(S.pendingLines.filter((l) => !S.pendingDups.has(l)), true); $("#yt-input") && ($("#yt-input").value = ""); break;
     case "yt-force": closeSheet(); startYoutube(S.pendingLines, true); $("#yt-input") && ($("#yt-input").value = ""); break;
     case "mic": dictate(el.dataset.target, el); break;
-    case "clear-jobs": S.jobs = S.jobs.filter((j) => !["listo", "error", "repetida"].includes(j.status)); refreshJobs(); break;
+    case "plan-b": { const j = S.jobs.find((x) => x.id === id); if (j) planBSheet(j); break; }
+    case "plan-b-import": {
+      importFiles._target = S.jobs.find((x) => x.id === id)?.target || "";
+      const fi = $("#file-input");
+      fi.accept = "audio/*,.mp3,.m4a,.aac,.wav,.flac,.ogg,.opus,.aiff";
+      closeSheet();
+      fi.click();
+      break;
+    }
+    case "retry-jobs": retryJobs(); break;
+    case "clear-jobs": S.jobs = S.jobs.filter((j) => !isDone(j)); refreshJobs(); break;
+    case "clear-failed": S.jobs = S.jobs.filter((j) => j.status !== "error"); refreshJobs(); break;
     case "paste-invite": pasteInvite(); break;
     case "copy-log": {
-      const txt = `Pacofy 2.5 · ${navigator.userAgent}\n` + JSON.parse(localStorage.getItem(PLOG_KEY) || "[]").join("\n");
+      const txt = `Pacofy 2.6 · ${navigator.userAgent}\n` + JSON.parse(localStorage.getItem(PLOG_KEY) || "[]").join("\n");
       navigator.clipboard.writeText(txt).then(() => toast("Registro copiado. Pégalo en el chat."), () => {
         sheet(`<h2>Registro</h2><textarea readonly style="min-height:300px;font-size:11px">${esc(txt)}</textarea><button class="btn secondary" data-action="close-sheet">Cerrar</button>`);
       });
@@ -1923,6 +2071,7 @@ audio.addEventListener("error", () => {
   try { if (navigator.audioSession) navigator.audioSession.type = "playback"; } catch { /* no disponible */ }
   setupMediaSession();
   render();
+  restoreJobs();
   setTimeout(autoLyrics, 3000);
   window.addEventListener("online", autoLyrics);
   updatePlayerUI();
