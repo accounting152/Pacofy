@@ -12,6 +12,7 @@ import json
 import secrets
 import mimetypes
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -104,7 +105,18 @@ mimetypes.add_type("text/javascript", ".js")
 
 JOBS = {}
 JOBS_LOCK = threading.Lock()
-WORK_SEM = threading.Semaphore(2)  # como mucho 2 conversiones a la vez
+# Las canciones se convierten de una en una y con pausas: si se le piden muchas seguidas, YouTube frena al PC.
+# Son los tiempos que recomienda yt-dlp (opción "-t sleep").
+QUEUE = []  # ids en espera, por orden de llegada
+QUEUE_COND = threading.Condition(JOBS_LOCK)
+PAUSE_MIN = float(os.environ.get("PACOFY_PAUSA_MIN", "10"))  # segundos entre una canción y la siguiente
+PAUSE_MAX = float(os.environ.get("PACOFY_PAUSA_MAX", "20"))
+REQUEST_PAUSE = 0.75  # segundos entre las peticiones de una misma canción
+
+BLOCK_RE = re.compile(r"not a bot|HTTP Error 429|too many requests|rate-limited|try again later", re.I)
+FORBIDDEN_RE = re.compile(r"HTTP Error 403", re.I)
+BLOCK_MSG = "YouTube ha frenado las descargas. Espera unas horas y pulsa «Reintentar»."
+FORBIDDEN_MSG = "YouTube ha rechazado esta descarga. Prueba a reintentarla más tarde."
 
 YOUTUBE_RE = re.compile(r"^https?://([a-z0-9-]+\.)*(youtube\.com|youtu\.be|youtube-nocookie\.com)/", re.I)
 
@@ -241,12 +253,14 @@ def new_job(kind, value, owner, title_hint=None):
         "duration": 0,
         "source_url": value if kind == "url" else "",
         "has_cover": False,
+        "blocked": False,  # True si YouTube ha frenado al PC
         "created": time.time(),
     }
-    with JOBS_LOCK:
+    with QUEUE_COND:
         JOBS[job_id] = job
-    threading.Thread(target=run_job, args=(job_id,), daemon=True).start()
-    return job
+        QUEUE.append(job_id)
+        QUEUE_COND.notify()
+    return dict(job)
 
 
 LIVE_WORDS = re.compile(
@@ -258,15 +272,18 @@ GOOD_WORDS = re.compile(r"official (audio|video|music video)|vídeo oficial|vide
 
 def pick_studio(query):
     """Busca en YouTube y elige la versión de estudio u oficial: nada de directos ni conciertos
-    (salvo que se pida expresamente, p. ej. «Estopa - La raja de tu falda en directo»)."""
+    (salvo que se pida expresamente, p. ej. «Estopa - La raja de tu falda en directo»).
+    Hace una sola búsqueda; si falla, no se repite, para no insistirle a YouTube."""
     want_live = bool(LIVE_WORDS.search(query))
-    try:
-        with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, "extract_flat": True, "noplaylist": True}) as ydl:
-            res = ydl.extract_info(f"ytsearch10:{query}", download=False) or {}
-    except Exception:
-        return f"ytsearch1:{query}"
+    opts = {"quiet": True, "no_warnings": True, "extract_flat": True, "noplaylist": True,
+            "sleep_interval_requests": REQUEST_PAUSE}
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        res = ydl.extract_info(f"ytsearch10:{query}", download=False) or {}
+    entries = [e for e in res.get("entries") or [] if e and e.get("id")]
+    if not entries:
+        raise RuntimeError("No he encontrado nada en YouTube con ese nombre.")
     best, best_score = None, None
-    for i, e in enumerate([e for e in res.get("entries") or [] if e and e.get("id")]):
+    for i, e in enumerate(entries):
         title = e.get("title") or ""
         channel = e.get("channel") or e.get("uploader") or ""
         dur = e.get("duration") or 0
@@ -287,7 +304,7 @@ def pick_studio(query):
         if best_score is None or score > best_score:
             best, best_score = e, score
     if not best:
-        return f"ytsearch1:{query}"
+        best = entries[0]
     return f"https://www.youtube.com/watch?v={best['id']}"
 
 
@@ -296,92 +313,156 @@ def update(job_id, **kw):
         JOBS[job_id].update(kw)
 
 
-def run_job(job_id):
-    with WORK_SEM:
-        job = JOBS[job_id]
+def next_job(last_owner):
+    """Saca de la cola la siguiente canción. Si esperan varios usuarios, se van turnando."""
+    with QUEUE_COND:
+        while True:
+            while not QUEUE:
+                QUEUE_COND.wait()
+            owners = list(dict.fromkeys(JOBS[k]["owner"] for k in QUEUE if k in JOBS))
+            if not owners:  # ya se habían borrado por antiguas
+                QUEUE.clear()
+                continue
+            # El dueño de la última canción pasa al final del turno.
+            order = owners if last_owner not in owners else [o for o in owners if o != last_owner] + [last_owner]
+            job_id = next(k for k in QUEUE if k in JOBS and JOBS[k]["owner"] == order[0])
+            QUEUE.remove(job_id)
+            return job_id
+
+
+def stop_queue():
+    """YouTube ha dicho basta: no se le pide nada más. Lo que esperaba queda para reintentar."""
+    with QUEUE_COND:
+        for k in QUEUE:
+            if k in JOBS:
+                JOBS[k].update(status="error", error=BLOCK_MSG, blocked=True)
+        n = len(QUEUE)
+        QUEUE.clear()
+    print(f"! YouTube ha frenado las descargas. Cola parada ({n} canciones en espera). Prueba dentro de unas horas.")
+
+
+def work_loop():
+    """Un solo trabajador: una canción, una pausa, la siguiente."""
+    owner = None
+    youtube_done = None  # cuándo se terminó de usar YouTube por última vez
+    forbidden = 0  # rechazos (403) seguidos
+    while True:
+        job_id = next_job(owner)
+        if youtube_done is not None:
+            wait = youtube_done + random.uniform(PAUSE_MIN, PAUSE_MAX) - time.monotonic()
+            if wait > 0:
+                time.sleep(wait)
+        owner = JOBS[job_id]["owner"] if job_id in JOBS else None
         try:
-            if yt_dlp is None:
-                raise RuntimeError("Falta yt-dlp en el PC. Ejecuta iniciar.bat otra vez.")
-            if not ffmpeg_available():
-                raise RuntimeError("Falta ffmpeg en el PC (mira las instrucciones).")
-            target = job["input"] if job["kind"] == "url" else pick_studio(job["input"])
-            out_tmpl = str(DATA_DIR / f"{job_id}.%(ext)s")
-
-            def hook(d):
-                if d.get("status") == "downloading":
-                    total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
-                    pct = int(d.get("downloaded_bytes", 0) * 90 / total) if total else 0
-                    update(job_id, status="descargando", progress=pct)
-                elif d.get("status") == "finished":
-                    update(job_id, status="convirtiendo", progress=92)
-
-            opts = {
-                "format": "bestaudio/best",
-                "outtmpl": out_tmpl,
-                "noplaylist": True,
-                "quiet": True,
-                "no_warnings": True,
-                "writethumbnail": True,
-                "progress_hooks": [hook],
-                "postprocessors": [
-                    {"key": "FFmpegExtractAudio", "preferredcodec": "mp3", "preferredquality": MP3_QUALITY},
-                    {"key": "FFmpegThumbnailsConvertor", "format": "jpg"},
-                ],
-            }
-            update(job_id, status="descargando")
-            with yt_dlp.YoutubeDL(opts) as ydl:
-                info = ydl.extract_info(target, download=True)
-            if info and info.get("entries"):
-                entries = [e for e in info["entries"] if e]
-                if not entries:
-                    raise RuntimeError("No he encontrado nada en YouTube con ese nombre.")
-                info = entries[0]
-            artist_guess = info.get("artist") or info.get("creator") or ""
-            if not artist_guess:
-                artist_guess = re.sub(r"\s*(- Topic|VEVO|Official)$", "", info.get("uploader") or info.get("channel") or "", flags=re.I)
-            title = info.get("track") or info.get("title") or job["input"]
-            if info.get("track"):
-                artist = artist_guess
-            else:
-                artist, title = clean_title(title, artist_guess)
-            if job["kind"] == "search" and not info.get("track") and " - " in job["input"]:
-                # Si escribiste "Artista - Canción", eso manda
-                a, t = job["input"].split(" - ", 1)
-                artist, title = a.strip(), t.strip()
-            mp3 = DATA_DIR / f"{job_id}.mp3"
-            if not mp3.exists():
-                raise RuntimeError("La conversión no ha generado el mp3.")
-            update(job_id, status="convirtiendo", progress=95)
-            jpg = DATA_DIR / f"{job_id}.jpg"
-            square_cover(jpg)
-            tmp = DATA_DIR / f"{job_id}_norm.mp3"
-            with NORM_SEM:
-                if normalize_file(mp3, tmp):
-                    tmp.replace(mp3)
-            lyrics = fetch_lyrics(artist, title, int(info.get("duration") or 0))
-            try:
-                write_tags(mp3, title, artist, info.get("album") or "", jpg, lyrics)
-            except Exception:  # noqa: BLE001 - las etiquetas no deben impedir tener la canción
-                traceback.print_exc()
-            update(
-                job_id,
-                status="listo",
-                progress=100,
-                title=title,
-                artist=artist,
-                album=info.get("album") or "",
-                duration=int(info.get("duration") or 0),
-                source_url=info.get("webpage_url") or job["source_url"],
-                has_cover=(DATA_DIR / f"{job_id}.jpg").exists(),
-                size=mp3.stat().st_size,
-                lyrics_synced=(lyrics or {}).get("synced", ""),
-                lyrics_plain=(lyrics or {}).get("plain", ""),
-            )
-        except Exception as e:  # noqa: BLE001
-            msg = str(e)
-            msg = re.sub(r"\x1b\[[0-9;]*m", "", msg).replace("ERROR: ", "")
+            result = run_job(job_id)
+        except Exception:  # noqa: BLE001 - un fallo raro no puede dejar la cola parada para siempre
             traceback.print_exc()
-            update(job_id, status="error", error=msg[:300])
+            result = "error"
+        youtube_done = time.monotonic()
+        # Un 403 suelto puede ser cosa de ese vídeo; dos seguidos ya son un freno.
+        forbidden = forbidden + 1 if result == "403" else 0
+        if forbidden >= 2:
+            update(job_id, error=BLOCK_MSG, blocked=True)
+        if result == "frenado" or forbidden >= 2:
+            forbidden = 0
+            stop_queue()
+
+
+def run_job(job_id):
+    """Convierte una canción. Devuelve "listo", "frenado", "403" o "error"."""
+    job = JOBS[job_id]
+    try:
+        if yt_dlp is None:
+            raise RuntimeError("Falta yt-dlp en el PC. Ejecuta iniciar.bat otra vez.")
+        if not ffmpeg_available():
+            raise RuntimeError("Falta ffmpeg en el PC (mira las instrucciones).")
+        target = job["input"] if job["kind"] == "url" else pick_studio(job["input"])
+        out_tmpl = str(DATA_DIR / f"{job_id}.%(ext)s")
+
+        def hook(d):
+            if d.get("status") == "downloading":
+                total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
+                pct = int(d.get("downloaded_bytes", 0) * 90 / total) if total else 0
+                update(job_id, status="descargando", progress=pct)
+            elif d.get("status") == "finished":
+                update(job_id, status="convirtiendo", progress=92)
+
+        opts = {
+            "format": "bestaudio/best",
+            "outtmpl": out_tmpl,
+            "noplaylist": True,
+            "sleep_interval_requests": REQUEST_PAUSE,
+            "quiet": True,
+            "no_warnings": True,
+            "writethumbnail": True,
+            "progress_hooks": [hook],
+            "postprocessors": [
+                {"key": "FFmpegExtractAudio", "preferredcodec": "mp3", "preferredquality": MP3_QUALITY},
+                {"key": "FFmpegThumbnailsConvertor", "format": "jpg"},
+            ],
+        }
+        update(job_id, status="descargando")
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(target, download=True)
+        if info and info.get("entries"):
+            entries = [e for e in info["entries"] if e]
+            if not entries:
+                raise RuntimeError("No he encontrado nada en YouTube con ese nombre.")
+            info = entries[0]
+        artist_guess = info.get("artist") or info.get("creator") or ""
+        if not artist_guess:
+            artist_guess = re.sub(r"\s*(- Topic|VEVO|Official)$", "", info.get("uploader") or info.get("channel") or "", flags=re.I)
+        title = info.get("track") or info.get("title") or job["input"]
+        if info.get("track"):
+            artist = artist_guess
+        else:
+            artist, title = clean_title(title, artist_guess)
+        if job["kind"] == "search" and not info.get("track") and " - " in job["input"]:
+            # Si escribiste "Artista - Canción", eso manda
+            a, t = job["input"].split(" - ", 1)
+            artist, title = a.strip(), t.strip()
+        mp3 = DATA_DIR / f"{job_id}.mp3"
+        if not mp3.exists():
+            raise RuntimeError("La conversión no ha generado el mp3.")
+        update(job_id, status="convirtiendo", progress=95)
+        jpg = DATA_DIR / f"{job_id}.jpg"
+        square_cover(jpg)
+        tmp = DATA_DIR / f"{job_id}_norm.mp3"
+        with NORM_SEM:
+            if normalize_file(mp3, tmp):
+                tmp.replace(mp3)
+        lyrics = fetch_lyrics(artist, title, int(info.get("duration") or 0))
+        try:
+            write_tags(mp3, title, artist, info.get("album") or "", jpg, lyrics)
+        except Exception:  # noqa: BLE001 - las etiquetas no deben impedir tener la canción
+            traceback.print_exc()
+        update(
+            job_id,
+            status="listo",
+            progress=100,
+            title=title,
+            artist=artist,
+            album=info.get("album") or "",
+            duration=int(info.get("duration") or 0),
+            source_url=info.get("webpage_url") or job["source_url"],
+            has_cover=(DATA_DIR / f"{job_id}.jpg").exists(),
+            size=mp3.stat().st_size,
+            lyrics_synced=(lyrics or {}).get("synced", ""),
+            lyrics_plain=(lyrics or {}).get("plain", ""),
+        )
+        return "listo"
+    except Exception as e:  # noqa: BLE001
+        msg = str(e)
+        msg = re.sub(r"\x1b\[[0-9;]*m", "", msg).replace("ERROR: ", "")
+        traceback.print_exc()
+        if BLOCK_RE.search(msg):
+            update(job_id, status="error", error=BLOCK_MSG, blocked=True)
+            return "frenado"
+        if FORBIDDEN_RE.search(msg):
+            update(job_id, status="error", error=FORBIDDEN_MSG)
+            return "403"
+        update(job_id, status="error", error=msg[:300])
+        return "error"
 
 
 def cleanup_loop():
@@ -655,6 +736,7 @@ def main():
     print("  Deja esta ventana abierta mientras conviertes.")
     print("=" * 52)
     threading.Thread(target=cleanup_loop, daemon=True).start()
+    threading.Thread(target=work_loop, daemon=True).start()
     server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
     try:
         server.serve_forever()
