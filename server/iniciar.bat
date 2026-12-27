@@ -27,5 +27,7 @@ if not exist ".venv" (
 )
 rem Actualiza yt-dlp en cada arranque: YouTube cambia a menudo.
 ".venv\Scripts\python.exe" -m pip install -q -U pip yt-dlp mutagen
+rem Lo que yt-dlp necesita para funcionar bien con YouTube (Deno, unos 50 MB la primera vez).
+".venv\Scripts\python.exe" -m pip install -q -U "yt-dlp[default,deno]"
 ".venv\Scripts\python.exe" pacofy_server.py
 pause
